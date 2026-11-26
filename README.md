@@ -333,6 +333,15 @@ in Scythe). Most areas null exactly or within a stated tolerance; stretched and 
 takes cannot (REAPER's élastique is proprietary). The full table, area by area, is in
 [docs/verification.md](docs/verification.md).
 
+Speed is tracked with `devbox run -- scripts/bench.sh`: device queries and switches, project
+parsing, effect instantiation, block and offline rendering, media loading and whole window
+frames, run on the REAPER projects in `~/music` (read only). `--runs 3` keeps each metric's
+median over three runs, `--save base.txt` keeps the result, and `--baseline base.txt` compares
+against it and prints one score, 100 being the baseline. `scripts/bench-vs-reaper.sh` renders
+the same projects (synthetic stock-effect stress projects and copies of the corpus) with Scythe
+and with REAPER, headless with its own configuration, and reports time, CPU, memory and whether
+the two renders null.
+
 ## Known gaps
 
 - Windows are drawn inside the main window, so none can move to a second screen.
