@@ -495,9 +495,7 @@ impl Session {
     /// Plays on `engine`, newly opened for `request`, in place of the current one (which played
     /// at `rate`), saving the choice with `save`.
     fn install_engine(&mut self, engine: Engine, rate: u32, request: &DeviceRequest, save: bool) {
-        if engine.sample_rate() != rate {
-            self.engine.pool().clear();
-        }
+        let released = (engine.sample_rate() != rate).then(|| self.engine.pool().clear());
         let mut engine = engine;
         engine.set_default_click_output(self.prefs.metronome_default_output);
         engine.set_buffering(buffering(&self.prefs.audio));
@@ -506,6 +504,10 @@ impl Session {
         engine.adopt_effects(&mut self.engine);
         let old = std::mem::replace(&mut self.engine, engine);
         drop(old);
+        // The old graph let go of the audio; the pool's hold on it is the last.
+        if let Some(released) = released {
+            std::thread::spawn(move || drop(released));
+        }
         self.audio_closed = false;
         self.preview = None;
         self.reset_device_errors();

@@ -29,7 +29,8 @@ pub fn render_project(project: &Project, selection: &RenderSelection) -> Result<
     }
     let encoding = Encoding::from_format(&settings.format);
     let rate = render_rate(&settings, project);
-    let pool = load_media(project, rate, settings.resample);
+    let ranges: Vec<_> = jobs.iter().map(|j| j.range).collect();
+    let pool = load_media(project, rate, settings.resample, &ranges);
     let mut written = Vec::new();
     for job in jobs {
         let source = scythe_core::render_source::project_for(project, job.source);
@@ -61,25 +62,18 @@ pub fn render_rate(settings: &RenderSettings, project: &Project) -> u32 {
     Encoding::from_format(&settings.format).sample_rate().unwrap_or_else(|| settings.render_rate(project))
 }
 
-/// Loads every file the project's items play, at `rate`.
-pub fn load_media(project: &Project, rate: u32, resample: scythe_core::render_settings::ResampleMode) -> MediaPool {
-    use rayon::prelude::*;
+/// Loads what rendering `ranges` of the project's items reads, at `rate`: only the files played
+/// there, and of those only the parts played when they play straight.
+pub fn load_media(
+    project: &Project,
+    rate: u32,
+    resample: scythe_core::render_settings::ResampleMode,
+    ranges: &[scythe_core::TimeRange],
+) -> MediaPool {
     let pool = MediaPool::with_resample(resample);
-    let mut files: Vec<PathBuf> = project
-        .tracks
-        .iter()
-        .flat_map(|t| &t.items)
-        .flat_map(|i| &i.takes)
-        .filter_map(|t| t.source.file().map(|f| scythe_core::rpp::resolve_media_path(project, f)))
-        .collect();
-    files.sort();
-    files.dedup();
-    files.par_iter().for_each(|path| {
-        if let Err(e) = pool.load(path, rate) {
-            eprintln!("warning: {e}");
-        }
-    });
-    pool.prepare_project(project);
+    for e in pool.load_for_render(project, rate, Some(ranges)) {
+        eprintln!("warning: {e}");
+    }
     pool
 }
 

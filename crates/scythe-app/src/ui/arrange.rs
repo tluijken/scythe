@@ -1087,7 +1087,10 @@ fn draw_item(
                 let mid = wave.center().y;
                 let half = wave.height() / 2.0;
                 let mut x = visible.left().floor();
-                while x < visible.right() {
+                let peaks = media.peaks_ready();
+                while let Some(peaks) = peaks
+                    && x < visible.right()
+                {
                     let t0 = axis.t(x) - item.position;
                     let t1 = axis.t(x + 1.0) - item.position;
                     let (Some(s0), Some(s1)) = (
@@ -1098,7 +1101,7 @@ fn draw_item(
                         continue;
                     };
                     let (f0, f1) = (s0.min(s1) * sr, s0.max(s1) * sr);
-                    let (lo, hi) = media.peaks.range(f0, f1.max(f0 + 1.0));
+                    let (lo, hi) = peaks.range(f0, f1.max(f0 + 1.0));
                     let g = (item.volume * take.volume) as f32;
                     let top = mid - (hi * g).clamp(-1.0, 1.0) * half;
                     let bottom = mid - (lo * g).clamp(-1.0, 1.0) * half;

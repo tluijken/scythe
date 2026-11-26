@@ -168,7 +168,6 @@ pub fn resample_with(data: &AudioData, target_rate: u32, mode: ResampleMode) -> 
     }
     resample_rate(data, data.sample_rate as f64, target_rate, mode)
 }
-
 /// Converts `data` as if it ran at `from` Hz to `target_rate`: a take's rate change without
 /// pitch preservation is a conversion from its file's rate times the play rate, with the same
 /// resampler (REAPER's renders at play rates 0.5, 0.9 and 1.5 null against this).
@@ -177,6 +176,34 @@ pub fn resample_rate(
     from: f64,
     target_rate: u32,
     mode: ResampleMode,
+) -> Result<AudioData, MediaError> {
+    resample_parts(data, from, target_rate, mode, None)
+}
+
+/// How far around its position an output frame of `mode` reads the input, when that is a few
+/// frames rather than the whole signal before it.
+fn local_reach(mode: ResampleMode) -> Option<usize> {
+    match mode {
+        ResampleMode::Sinc { half, .. } => Some(half as usize + 1),
+        ResampleMode::Linear => Some(2),
+        ResampleMode::Point => Some(1),
+        ResampleMode::LinearIir { .. } | ResampleMode::R8brain => None,
+    }
+}
+
+/// Converts one channel's output frames from the given one on into the slice.
+type FillRange<'a> = dyn Fn(&[f32], u64, &mut [f32]) + Sync + 'a;
+
+/// [`resample_rate`] of input that holds the signal only in the frames `parts` names (the last
+/// reaching the input's end when the flag says so) and silence elsewhere: only output frames
+/// that read nothing but those are converted, the rest stay silent. `parts` needs a mode with a
+/// [`local_reach`].
+fn resample_parts(
+    data: &AudioData,
+    from: f64,
+    target_rate: u32,
+    mode: ResampleMode,
+    parts: Option<(&[std::ops::Range<usize>], bool)>,
 ) -> Result<AudioData, MediaError> {
     if from.is_nan() || from <= 0.0 || target_rate == 0 {
         return Err(MediaError::Resample("zero sample rate".into()));
@@ -192,12 +219,42 @@ pub fn resample_rate(
         return Ok(AudioData { sample_rate: target_rate, channels: data.channels.clone() });
     }
     let out_frames = (data.frames() as f64 * to as f64 / from as f64).round() as usize;
+    let ranges: Vec<std::ops::Range<usize>> = match parts {
+        None => std::iter::once(0..out_frames).collect(),
+        Some((read, to_end)) => {
+            let reach = local_reach(mode).ok_or_else(|| MediaError::Resample("not a local resampler".into()))?;
+            read.iter()
+                .map(|r| {
+                    let lo = if r.start == 0 { 0 } else { r.start + reach };
+                    let hi = if to_end && r.end >= data.frames() {
+                        out_frames
+                    } else {
+                        (r.end.saturating_sub(reach) as u64 * to / from) as usize
+                    };
+                    (lo as u64 * to).div_ceil(from) as usize..hi.min(out_frames)
+                })
+                .filter(|r| !r.is_empty())
+                .collect()
+        }
+    };
     let step = from as f64 / to as f64;
+    let each = |fill: &FillRange<'_>| -> Vec<Vec<f32>> {
+        data.channels
+            .iter()
+            .map(|ch| {
+                let mut out = vec![0.0; out_frames];
+                for r in &ranges {
+                    fill(ch, r.start as u64, &mut out[r.clone()]);
+                }
+                out
+            })
+            .collect()
+    };
     let channels = match mode {
         ResampleMode::Sinc { half, tabled } => {
             let kernel = SincKernel::new(step, half as usize, tabled);
             let phases = PhaseTable::new(&kernel, from, to);
-            data.channels.iter().map(|ch| phases.convert(&kernel, ch, from, to, out_frames)).collect()
+            each(&|ch, start, out| phases.convert_range(&kernel, ch, from, to, start, out))
         }
         ResampleMode::R8brain => data
             .channels
@@ -206,16 +263,12 @@ pub fn resample_rate(
             .collect(),
         // The frame before the read position, so a position landing exactly on a frame reads the
         // one before it.
-        ResampleMode::Point => data
-            .channels
-            .iter()
-            .map(|ch| {
-                (0..out_frames as u64)
-                    .map(|j| ch.get((j * from).div_ceil(to).saturating_sub(1) as usize).copied().unwrap_or(0.0))
-                    .collect()
-            })
-            .collect(),
-        ResampleMode::Linear => data.channels.iter().map(|ch| linear(ch, from, to, out_frames)).collect(),
+        ResampleMode::Point => each(&|ch, start, out| {
+            for (j, s) in (start..).zip(out.iter_mut()) {
+                *s = ch.get((j * from).div_ceil(to).saturating_sub(1) as usize).copied().unwrap_or(0.0);
+            }
+        }),
+        ResampleMode::Linear => each(&|ch, start, out| linear_into(ch, from, to, start, out)),
         ResampleMode::LinearIir { stages } => {
             // A 2-pole low-pass at 0.693 (one stage) or 0.792 (two stages) of the lower Nyquist
             // frequency, run at the higher of the two rates.
@@ -247,16 +300,19 @@ pub fn resample_rate(
 }
 
 fn linear(input: &[f32], from: u64, to: u64, frames: usize) -> Vec<f32> {
-    let at = |i: u64| input.get(i as usize).copied().unwrap_or(0.0) as f64;
-    (0..frames as u64)
-        .map(|j| {
-            let (i, rem) = (j * from / to, j * from % to);
-            let f = rem as f64 / to as f64;
-            (at(i) * (1.0 - f) + at(i + 1) * f) as f32
-        })
-        .collect()
+    let mut out = vec![0.0; frames];
+    linear_into(input, from, to, 0, &mut out);
+    out
 }
 
+fn linear_into(input: &[f32], from: u64, to: u64, start: u64, out: &mut [f32]) {
+    let at = |i: u64| input.get(i as usize).copied().unwrap_or(0.0) as f64;
+    for (j, s) in (start..).zip(out.iter_mut()) {
+        let (i, rem) = (j * from / to, j * from % to);
+        let f = rem as f64 / to as f64;
+        *s = (at(i) * (1.0 - f) + at(i + 1) * f) as f32;
+    }
+}
 /// RBJ low-pass biquad with a Q of 0.707, in place.
 fn lowpass(x: &mut [f64], w: f64) {
     let (sin, cos) = w.sin_cos();
@@ -367,14 +423,20 @@ impl PhaseTable {
         Self { weights, unit }
     }
 
+    #[cfg(test)]
     fn convert(&self, kernel: &SincKernel, input: &[f32], from: u64, to: u64, frames: usize) -> Vec<f32> {
+        let mut out = vec![0.0; frames];
+        self.convert_range(kernel, input, from, to, 0, &mut out);
+        out
+    }
+
+    /// Output frames `start..` into `out`, in chunks on every core.
+    fn convert_range(&self, kernel: &SincKernel, input: &[f32], from: u64, to: u64, start: u64, out: &mut [f32]) {
         use rayon::prelude::*;
         const CHUNK: usize = 1 << 16;
-        let mut out = vec![0.0; frames];
         out.par_chunks_mut(CHUNK).enumerate().for_each(|(i, chunk)| {
-            self.convert_into(kernel, input, from, to, (i * CHUNK) as u64, chunk);
+            self.convert_into(kernel, input, from, to, start + (i * CHUNK) as u64, chunk);
         });
-        out
     }
 
     /// Output frames `start..` into `out`. Away from the input's ends, frames go four at a
@@ -543,12 +605,30 @@ pub struct Media {
     pub path: PathBuf,
     pub source_rate: u32,
     pub audio: Arc<AudioData>,
-    pub peaks: Peaks,
+    /// Only the parts a render reads were decoded: the rest is silent, and the audio may end
+    /// before the file does.
+    pub partial: bool,
+    peaks: std::sync::OnceLock<Peaks>,
 }
 
 impl Media {
+    pub fn new(path: PathBuf, source_rate: u32, audio: Arc<AudioData>) -> Self {
+        Self { path, source_rate, audio, partial: false, peaks: std::sync::OnceLock::new() }
+    }
+
     pub fn duration(&self) -> f64 {
         self.audio.duration()
+    }
+
+    /// The waveform, computed on first use (slow for a long file; the loaders compute it on
+    /// their own threads once the audio is ready).
+    pub fn peaks(&self) -> &Peaks {
+        self.peaks.get_or_init(|| Peaks::compute(&self.audio, Peaks::DEFAULT_RESOLUTION))
+    }
+
+    /// The waveform once computed.
+    pub fn peaks_ready(&self) -> Option<&Peaks> {
+        self.peaks.get()
     }
 }
 
@@ -605,6 +685,11 @@ pub struct MediaPool {
     resample: ResampleMode,
     /// Where decoded and converted files are kept between sessions, when they are.
     disk: Option<crate::media_cache::DiskCache>,
+    /// Waveforms are computed on the media threads as files load, for a window drawing them.
+    background_peaks: bool,
+    /// The project time partly decoded files were read for (`load_for_render`); `None` while
+    /// every file is whole.
+    window: Mutex<Option<Vec<(f64, f64)>>>,
 }
 
 type ProcessedKey = (PathBuf, (u64, u64, u64, i32));
@@ -631,6 +716,12 @@ impl MediaPool {
         self
     }
 
+    /// Computes each file's waveform on the media threads once its audio is ready.
+    pub fn with_background_peaks(mut self) -> Self {
+        self.background_peaks = true;
+        self
+    }
+
     pub fn resample_mode(&self) -> ResampleMode {
         self.resample
     }
@@ -646,7 +737,7 @@ impl MediaPool {
         if let Some(done) = self.processed(path, processing) {
             return Some(done);
         }
-        let base = self.ready(path)?;
+        let base = self.ready(path).filter(|m| !m.partial)?;
         let rate = base.audio.sample_rate;
         let audio = media_threads().install(|| {
             if processing.shifts() {
@@ -679,7 +770,7 @@ impl MediaPool {
         if let Some(done) = self.warped(path, warp) {
             return Some(done);
         }
-        let base = self.ready(path)?;
+        let base = self.ready(path).filter(|m| !m.partial)?;
         let audio = Arc::new(media_threads().install(|| crate::warp::render(&base.audio, warp, self.resample)));
         self.warped.lock().unwrap().insert((path.to_owned(), warp.key()), audio.clone());
         Some(audio)
@@ -720,7 +811,7 @@ impl MediaPool {
     /// has not changed since.
     pub fn load(&self, path: &Path, engine_rate: u32) -> Result<Arc<Media>, MediaError> {
         self.refresh(path);
-        if let Some(m) = self.ready(path) {
+        if let Some(m) = self.ready(path).filter(|m| !m.partial) {
             return Ok(m);
         }
         let stamp = stamp(path);
@@ -730,26 +821,130 @@ impl MediaPool {
                 Some(hit) => (hit.source_rate, hit.audio),
                 None => {
                     let raw = decode_file(path)?;
-                    let audio = resample_with(&raw, engine_rate, self.resample)?;
+                    let source_rate = raw.sample_rate;
+                    let audio = if source_rate == engine_rate || raw.frames() == 0 {
+                        AudioData { sample_rate: engine_rate, channels: raw.channels }
+                    } else {
+                        resample_with(&raw, engine_rate, self.resample)?
+                    };
                     if let Some((cache, entry)) = &cached
-                        && crate::media_cache::worth_keeping(path, raw.sample_rate, engine_rate)
-                        && let Err(e) = cache.write(entry, raw.sample_rate, &audio)
+                        && crate::media_cache::worth_keeping(path, source_rate, engine_rate)
+                        && let Err(e) = cache.write(entry, source_rate, &audio)
                     {
                         eprintln!("media cache: cannot keep {}: {e}", path.display());
                     }
-                    (raw.sample_rate, audio)
+                    (source_rate, audio)
                 }
             };
-            let peaks = Peaks::compute(&audio, Peaks::DEFAULT_RESOLUTION);
-            Ok(Arc::new(Media { path: path.to_owned(), source_rate, audio: Arc::new(audio), peaks }))
+            Ok(Arc::new(Media::new(path.to_owned(), source_rate, Arc::new(audio))))
         });
-        let state = match &result {
+        self.store(path, stamp, &result);
+        if self.background_peaks
+            && let Ok(m) = &result
+        {
+            let m = m.clone();
+            media_threads().spawn(move || {
+                m.peaks();
+            });
+        }
+        result
+    }
+
+    fn store(&self, path: &Path, stamp: Stamp, result: &Result<Arc<Media>, MediaError>) {
+        let state = match result {
             Ok(m) => MediaState::Ready(m.clone()),
             Err(e) => MediaState::Failed(e.to_string()),
         };
         self.entries.lock().unwrap().insert(path.to_owned(), state);
         self.stamps.lock().unwrap().insert(path.to_owned(), stamp);
+    }
+
+    /// Decodes the `spans` (seconds) of `path` a render reads, silence around them; the whole
+    /// file when it cannot be read in parts. Never kept in the disk cache.
+    fn load_spans(
+        &self,
+        path: &Path,
+        engine_rate: u32,
+        spans: &[(f64, f64)],
+        wraps: bool,
+    ) -> Result<Arc<Media>, MediaError> {
+        /// Source frames decoded around each span: more than any resampler reads around a frame.
+        const PAD: usize = 1024;
+        if let Some(m) = self.ready(path) {
+            return Ok(m);
+        }
+        let whole = || self.load(path, engine_rate);
+        if crate::video::is_video_file(path) || matches!(extension(path).as_deref(), Some("opus" | "wv" | "rpp")) {
+            return whole();
+        }
+        let stamp = stamp(path);
+        let Ok(parts) = scythe_decode::decode_spans(path, spans, PAD) else { return whole() };
+        let complete = parts.read.len() == 1 && parts.read[0].start == 0 && parts.to_end;
+        if parts.read.is_empty() || (wraps && parts.to_end && !complete) {
+            return whole();
+        }
+        let raw = AudioData { sample_rate: parts.audio.sample_rate, channels: parts.audio.channels };
+        let audio = if raw.sample_rate == engine_rate || raw.frames() == 0 {
+            AudioData { sample_rate: engine_rate, channels: raw.channels }
+        } else if local_reach(self.resample).is_some() {
+            let parts = Some((&parts.read[..], parts.to_end));
+            media_threads()
+                .install(|| resample_parts(&raw, raw.sample_rate as f64, engine_rate, self.resample, parts))?
+        } else {
+            return whole();
+        };
+        let mut media = Media::new(path.to_owned(), raw.sample_rate, Arc::new(audio));
+        media.partial = !complete;
+        let result = Ok(Arc::new(media));
+        self.store(path, stamp, &result);
         result
+    }
+
+    /// Loads what rendering `ranges` of `project` at `rate` reads ([`crate::media_reads::plan`]),
+    /// or every file whole without `ranges`, and prepares the processed copies. A render that
+    /// reads outside what was loaded (`covers`) loads again without `ranges`. Answers the files
+    /// that failed.
+    pub fn load_for_render(
+        &self,
+        project: &scythe_core::Project,
+        rate: u32,
+        ranges: Option<&[scythe_core::TimeRange]>,
+    ) -> Vec<MediaError> {
+        use crate::media_reads::Reads;
+        use rayon::prelude::*;
+        let plan = ranges.filter(|_| project.playrate.is_normal()).map(|r| crate::media_reads::plan(project, r));
+        let (window, mut files): (_, Vec<(PathBuf, Reads)>) = match plan {
+            Some((window, files)) => (Some(window), files.into_iter().collect()),
+            None => {
+                let files = project
+                    .tracks
+                    .iter()
+                    .flat_map(|t| &t.items)
+                    .flat_map(|i| &i.takes)
+                    .filter_map(|t| t.source.file().map(|f| scythe_core::rpp::resolve_media_path(project, f)))
+                    .map(|p| (p, Reads::Whole))
+                    .collect();
+                (None, files)
+            }
+        };
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files.dedup_by(|a, b| a.0 == b.0);
+        let errors = files
+            .par_iter()
+            .filter_map(|(path, reads)| match reads {
+                Reads::Whole => self.load(path, rate).err(),
+                Reads::Spans { spans, wraps } => self.load_spans(path, rate, spans, *wraps).err(),
+            })
+            .collect();
+        *self.window.lock().unwrap() = window;
+        self.prepare_project(project);
+        errors
+    }
+
+    /// Whether what `load_for_render` loaded holds everything a render reads from `from` to `to`
+    /// seconds of project time.
+    pub fn covers(&self, from: f64, to: f64) -> bool {
+        self.window.lock().unwrap().as_ref().is_none_or(|w| w.iter().any(|&(a, b)| a <= from && to <= b))
     }
 
     /// Forgets a file whose modification time or size changed since it was read (written anew
@@ -773,12 +968,23 @@ impl MediaPool {
         self.warped.lock().unwrap().retain(|k, _| k.0 != path);
     }
 
-    pub fn clear(&self) {
-        self.entries.lock().unwrap().clear();
+    /// Forgets every file, handing back their audio: freeing a set's takes tens of
+    /// milliseconds, which a caller on the window's thread can leave to another.
+    pub fn clear(&self) -> Released {
+        let entries = std::mem::take(&mut *self.entries.lock().unwrap());
+        let processed = std::mem::take(&mut *self.processed.lock().unwrap());
+        let warped = std::mem::take(&mut *self.warped.lock().unwrap());
         self.stamps.lock().unwrap().clear();
-        self.processed.lock().unwrap().clear();
-        self.warped.lock().unwrap().clear();
+        *self.window.lock().unwrap() = None;
+        Released { _entries: entries, _processed: processed, _warped: warped }
     }
+}
+
+/// Audio a pool let go of ([`MediaPool::clear`]), freed when dropped.
+pub struct Released {
+    _entries: HashMap<PathBuf, MediaState>,
+    _processed: HashMap<ProcessedKey, Arc<AudioData>>,
+    _warped: HashMap<(PathBuf, u64), Arc<AudioData>>,
 }
 
 #[cfg(test)]
@@ -967,5 +1173,122 @@ mod tests {
             let want = if a < b { (lo, hi) } else { (0.0, 0.0) };
             assert_eq!(got, want, "peaks {a}..{b}");
         }
+    }
+
+    fn noise(frames: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed | 1;
+        (0..frames)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+            })
+            .collect()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("scythe-media-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The frames a render reads come out as decoding and converting the whole file gives them,
+    /// in every mode that converts frame by frame; the rest of the file is not decoded.
+    #[test]
+    fn spans_decode_the_samples_a_whole_load_gives() {
+        let dir = scratch("spans");
+        let path = dir.join("long.wav");
+        write_wav(&path, 48_000, &[noise(6 * 48_000, 1), noise(6 * 48_000, 2)]);
+        let modes = [
+            ResampleMode::default(),
+            ResampleMode::PLAYBACK,
+            ResampleMode::Sinc { half: 384, tabled: false },
+            ResampleMode::Linear,
+            ResampleMode::Point,
+            ResampleMode::R8brain,
+        ];
+        for mode in modes {
+            for rate in [48_000, 44_100] {
+                let whole = MediaPool::with_resample(mode).load(&path, rate).unwrap();
+                let part = MediaPool::with_resample(mode).load_spans(&path, rate, &[(2.0, 3.0)], false).unwrap();
+                let converts = mode == ResampleMode::R8brain && rate != 48_000;
+                assert_eq!(part.partial, !converts, "{mode:?} at {rate}");
+                if part.partial {
+                    assert!(part.audio.frames() < whole.audio.frames() * 3 / 4, "{mode:?} at {rate}");
+                }
+                let r = rate as usize;
+                for (w, p) in whole.audio.channels.iter().zip(&part.audio.channels) {
+                    let read = 2 * r..3 * r;
+                    let same = w[read.clone()].iter().zip(&p[read]).all(|(a, b)| a.to_bits() == b.to_bits());
+                    assert!(same, "{mode:?} at {rate}");
+                    if part.partial {
+                        assert!(p[..r].iter().all(|&s| s == 0.0), "nothing decoded before the span");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A looped item reading past the file's end reads its start again: the whole file loads.
+    #[test]
+    fn a_loop_past_the_end_loads_the_whole_file() {
+        let dir = scratch("wrap");
+        let path = dir.join("short.wav");
+        write_wav(&path, 48_000, &[noise(2 * 48_000, 3)]);
+        let pool = MediaPool::default();
+        let media = pool.load_spans(&path, 48_000, &[(1.5, 2.5)], true).unwrap();
+        assert!(!media.partial);
+        assert_eq!(*media.audio, decode_file(&path).unwrap());
+        let unlooped = MediaPool::default().load_spans(&path, 48_000, &[(1.5, 2.5)], false).unwrap();
+        assert!(unlooped.partial);
+        assert_eq!(unlooped.audio.frames(), 2 * 48_000, "the span ends at the file's end");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Rendering a range from media loaded for it gives the samples rendering it from whole files
+    /// does: straight, offset, looped and converted items, and items far from the range. A
+    /// render reading outside what was loaded loads everything first.
+    #[test]
+    fn a_render_from_media_loaded_for_its_range_matches_one_from_whole_files() {
+        use scythe_core::{Item, Project, Take, TimeRange};
+        let dir = scratch("render");
+        let a = dir.join("a.wav");
+        let b = dir.join("b.wav");
+        let c = dir.join("c.wav");
+        write_wav(&a, 48_000, &[noise(20 * 48_000, 4), noise(20 * 48_000, 5)]);
+        write_wav(&b, 44_100, &[noise(3 * 44_100, 6)]);
+        write_wav(&c, 48_000, &[noise(4 * 48_000, 7)]);
+        let mut p = Project::default();
+        let t = p.add_track("t");
+        let mut offset = Item::new(1.0, 15.0, Take::from_file(a.clone()));
+        offset.takes[0].source_offset = 2.5;
+        let mut looped = Item::new(4.0, 9.0, Take::from_file(b));
+        looped.looped = true;
+        let far = Item::new(40.0, 4.0, Take::from_file(c));
+        let straight = Item::new(6.5, 3.0, Take::from_file(a));
+        p.track_mut(t).unwrap().items = vec![offset, looped, far, straight];
+        let render = |pool: &MediaPool, range: TimeRange| {
+            let mut out = Vec::new();
+            crate::bounce::render_blocks(&p, pool, range, 48_000, |l, r| out.extend(l.iter().chain(r)), |_| {})
+                .unwrap();
+            out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        let whole = MediaPool::with_resample(ResampleMode::default());
+        assert!(whole.load_for_render(&p, 48_000, None).is_empty());
+        for range in [TimeRange::new(7.0, 9.5), TimeRange::new(0.0, 3.0), TimeRange::new(12.0, 14.0)] {
+            let part = MediaPool::with_resample(ResampleMode::default());
+            assert!(part.load_for_render(&p, 48_000, Some(&[range])).is_empty());
+            assert!(part.ready(&dir.join("c.wav")).is_none(), "an item far from the range is not loaded");
+            assert_eq!(render(&part, range), render(&whole, range), "{range:?}");
+        }
+        let elsewhere = MediaPool::with_resample(ResampleMode::default());
+        elsewhere.load_for_render(&p, 48_000, Some(&[TimeRange::new(0.0, 1.0)]));
+        let range = TimeRange::new(10.0, 12.0);
+        assert!(!elsewhere.covers(range.start, range.end));
+        assert_eq!(render(&elsewhere, range), render(&whole, range));
+        assert!(elsewhere.covers(range.start, range.end));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -2234,7 +2234,7 @@ fn a_file_overwritten_in_place_is_read_again() {
     overwrite(0.125, 10);
     let rate = s.engine.sample_rate();
     let reloaded = s.engine.pool().load(&wav, rate).unwrap();
-    assert!((reloaded.peaks.range(0.0, 1000.0).1 - 0.125).abs() < 0.01, "a load reads the new file");
+    assert!((reloaded.peaks().range(0.0, 1000.0).1 - 0.125).abs() < 0.01, "a load reads the new file");
     std::fs::remove_dir_all(&dir).ok();
 }
 

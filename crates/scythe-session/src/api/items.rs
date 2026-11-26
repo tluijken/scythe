@@ -146,7 +146,7 @@ fn peaks(session: &Session, item: u64, from: Option<f64>, to: Option<f64>, width
                 let (lo, hi) = match span {
                     (Some(s0), Some(s1)) => {
                         let (f0, f1) = (s0.min(s1) * sr, s0.max(s1) * sr);
-                        media.peaks.range(f0, f1.max(f0 + 1.0))
+                        media.peaks().range(f0, f1.max(f0 + 1.0))
                     }
                     _ => (0.0, 0.0),
                 };

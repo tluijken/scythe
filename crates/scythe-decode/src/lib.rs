@@ -7,7 +7,9 @@ use std::fs::File;
 use std::path::Path;
 
 use symphonia::core::codecs::audio::AudioDecoderOptions;
-use symphonia::core::codecs::audio::well_known::{CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3};
+use symphonia::core::codecs::audio::well_known::{
+    CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_PCM_F64BE_PLANAR, CODEC_ID_PCM_S32LE,
+};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
@@ -45,90 +47,258 @@ impl std::error::Error for Error {}
 /// loads a sample. Both play MP3 gapless, as REAPER 7.65 does: the Xing/Info header frame, the
 /// encoder and decoder delay and the padding (from the LAME header) are left out.
 pub fn decode(path: &Path, sampler: bool) -> Result<Audio, Error> {
-    let decode_err = Error::Decode;
-    let open_err = Error::Open;
-    let file = File::open(path).map_err(open_err)?;
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
-    let probe = |source: Box<dyn MediaSource>| {
-        let mss = MediaSourceStream::new(source, Default::default());
-        symphonia::default::get_probe()
-            .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-            .map_err(|e| decode_err(e.to_string()))
+    let mut stream = Stream::open(path)?;
+    let mut channels = Vec::new();
+    stream.read_from_start(&mut channels, None)?;
+    stream.finish(channels, sampler)
+}
+
+/// What [`decode_spans`] read of a file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spans {
+    /// The file's samples within `read` as [`decode`] gives them, silence elsewhere, up to the
+    /// end of the last span or of the file.
+    pub audio: Audio,
+    /// The frames holding the file's samples, in order.
+    pub read: Vec<std::ops::Range<usize>>,
+    /// Whether `audio` ends where the file does.
+    pub to_end: bool,
+}
+
+/// Decodes the parts of `path` a media item reads: `spans` in seconds of the file, each widened
+/// by `pad` frames. Uncompressed files seek to each span; anything else decodes from the start
+/// up to the last span's end, which gives the same samples as decoding the whole file.
+pub fn decode_spans(path: &Path, spans: &[(f64, f64)], pad: usize) -> Result<Spans, Error> {
+    let mut stream = Stream::open(path)?;
+    let Some(rate) = stream.rate.filter(|&r| r > 0) else {
+        let audio = stream.finish_whole()?;
+        let frames = audio.channels.first().map_or(0, Vec::len);
+        return Ok(Spans { audio, read: std::iter::once(0..frames).collect(), to_end: true });
     };
-
-    let mut format = probe(Box::new(file))?;
-    let is_mp3 = format
-        .default_track(TrackType::Audio)
-        .and_then(|t| t.codec_params.as_ref())
-        .and_then(|p| p.audio())
-        .is_some_and(|p| p.codec == CODEC_ID_MP3);
-    if is_mp3 {
-        let mut bytes = std::fs::read(path).map_err(open_err)?;
-        if lower_lsf_mid_side_gain(&mut bytes) {
-            format = probe(Box::new(std::io::Cursor::new(bytes)))?;
+    let mut frames: Vec<std::ops::Range<usize>> = spans
+        .iter()
+        .filter(|(a, b)| b > a)
+        .map(|&(a, b)| {
+            let from = ((a * rate as f64).floor().max(0.0) as usize).saturating_sub(pad);
+            from..(b * rate as f64).ceil().max(0.0) as usize + pad
+        })
+        .collect();
+    frames.sort_by_key(|r| r.start);
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    for r in frames {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
         }
     }
-    let track = format.default_track(TrackType::Audio).ok_or_else(|| decode_err("no audio track".into()))?;
-    let track_id = track.id;
-    let params = track
-        .codec_params
-        .as_ref()
-        .and_then(|p| p.audio())
-        .ok_or_else(|| decode_err("no audio codec parameters".into()))?;
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(params, &AudioDecoderOptions::default())
-        .map_err(|e| decode_err(e.to_string()))?;
-    // REAPER's MPEG decoder scales its output by 32767/32768.
-    let mpeg = [CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3].contains(&params.codec);
-
-    let mut sample_rate = params.sample_rate.unwrap_or(0);
-    let mut channels: Vec<Vec<f32>> = Vec::new();
-    let mut planes: Vec<Vec<f32>> = Vec::new();
-    loop {
-        let packet = match format.next_packet() {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(SymphoniaError::ResetRequired) => break,
-            Err(e) => return Err(decode_err(e.to_string())),
-        };
-        if packet.track_id != track_id {
-            continue;
+    let Some(end) = merged.last().map(|r| r.end) else {
+        return Ok(Spans { audio: Audio { sample_rate: rate, channels: Vec::new() }, read: Vec::new(), to_end: false });
+    };
+    let mut channels = Vec::new();
+    if !stream.seekable() {
+        let mut to_end = stream.read_from_start(&mut channels, Some(end))?;
+        // The spans were placed at the rate the header gave; a stream at another reads on.
+        if !to_end && stream.rate != Some(rate) {
+            to_end = stream.read_from_start(&mut channels, None)?;
         }
-        match decoder.decode(&packet) {
+        let audio = stream.finish(channels, false)?;
+        let frames = audio.channels.first().map_or(0, Vec::len);
+        return Ok(Spans { audio, read: std::iter::once(0..frames).collect(), to_end });
+    }
+    let mut read = Vec::new();
+    let mut to_end = false;
+    for span in merged {
+        let Some(stop) = stream.read_span(&mut channels, span.clone(), end)? else {
+            to_end = true;
+            break;
+        };
+        read.push(span.start..stop);
+        if stop < span.end {
+            to_end = true;
+            break;
+        }
+    }
+    let len = read.last().map_or(0, |r| r.end);
+    for c in &mut channels {
+        c.truncate(len);
+    }
+    let audio = stream.finish(channels, false)?;
+    Ok(Spans { audio, read, to_end })
+}
+
+/// An opened file's audio track and its decoder.
+struct Stream {
+    format: Box<dyn symphonia::core::formats::FormatReader>,
+    decoder: Box<dyn symphonia::core::codecs::audio::AudioDecoder>,
+    track_id: u32,
+    rate: Option<u32>,
+    /// REAPER's MPEG decoder scales its output by 32767/32768.
+    mpeg: bool,
+    /// An uncompressed codec whose packets are stamped in frames, which seeks exactly.
+    pcm: bool,
+    planes: Vec<Vec<f32>>,
+}
+
+impl Stream {
+    fn open(path: &Path) -> Result<Self, Error> {
+        let decode_err = Error::Decode;
+        let open_err = Error::Open;
+        let file = File::open(path).map_err(open_err)?;
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+        let probe = |source: Box<dyn MediaSource>| {
+            let mss = MediaSourceStream::new(source, Default::default());
+            symphonia::default::get_probe()
+                .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+                .map_err(|e| decode_err(e.to_string()))
+        };
+
+        let mut format = probe(Box::new(file))?;
+        let is_mp3 = format
+            .default_track(TrackType::Audio)
+            .and_then(|t| t.codec_params.as_ref())
+            .and_then(|p| p.audio())
+            .is_some_and(|p| p.codec == CODEC_ID_MP3);
+        if is_mp3 {
+            let mut bytes = std::fs::read(path).map_err(open_err)?;
+            if lower_lsf_mid_side_gain(&mut bytes) {
+                format = probe(Box::new(std::io::Cursor::new(bytes)))?;
+            }
+        }
+        let track = format.default_track(TrackType::Audio).ok_or_else(|| decode_err("no audio track".into()))?;
+        let track_id = track.id;
+        let params = track
+            .codec_params
+            .as_ref()
+            .and_then(|p| p.audio())
+            .ok_or_else(|| decode_err("no audio codec parameters".into()))?;
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(params, &AudioDecoderOptions::default())
+            .map_err(|e| decode_err(e.to_string()))?;
+        let mpeg = [CODEC_ID_MP1, CODEC_ID_MP2, CODEC_ID_MP3].contains(&params.codec);
+        let rate = params.sample_rate;
+        let in_frames = rate.is_some_and(|r| {
+            track.time_base.is_some_and(|tb| tb.numer.get() == 1 && tb.denom.get() == r) && track.num_frames.is_some()
+        });
+        let pcm = in_frames && (CODEC_ID_PCM_S32LE..=CODEC_ID_PCM_F64BE_PLANAR).contains(&params.codec);
+        Ok(Self { format, decoder, track_id, rate, mpeg, pcm, planes: Vec::new() })
+    }
+
+    fn seekable(&self) -> bool {
+        self.pcm
+    }
+
+    /// The next packet of the track, `None` at the end of the stream.
+    fn next_packet(&mut self) -> Result<Option<symphonia::core::packet::Packet>, Error> {
+        loop {
+            match self.format.next_packet() {
+                Ok(Some(p)) if p.track_id != self.track_id => continue,
+                Ok(Some(p)) => return Ok(Some(p)),
+                Ok(None) | Err(SymphoniaError::ResetRequired) => return Ok(None),
+                Err(e) => return Err(Error::Decode(e.to_string())),
+            }
+        }
+    }
+
+    /// Decodes a packet into `planes`, answering its frames; `None` for a corrupt packet, which
+    /// is skipped: the rest of the stream is usually fine.
+    fn decode_packet(&mut self, packet: &symphonia::core::packet::Packet) -> Result<Option<usize>, Error> {
+        match self.decoder.decode(packet) {
             Ok(buf) => {
-                sample_rate = buf.spec().rate();
-                buf.copy_to_vecs_planar::<f32>(&mut planes);
-                let frames = buf.frames();
-                if channels.len() < planes.len() {
-                    let have = channels.first().map_or(0, Vec::len);
-                    channels.resize_with(planes.len(), || vec![0.0; have]);
-                }
-                for (dst, src) in channels.iter_mut().zip(&planes) {
-                    dst.extend_from_slice(&src[..frames.min(src.len())]);
+                self.rate = Some(buf.spec().rate());
+                buf.copy_to_vecs_planar::<f32>(&mut self.planes);
+                Ok(Some(buf.frames()))
+            }
+            Err(SymphoniaError::DecodeError(_)) => Ok(None),
+            Err(e) => Err(Error::Decode(e.to_string())),
+        }
+    }
+
+    /// Appends the stream from where it stands to `channels`, until at least `until` frames are
+    /// there when given. Answers whether the stream ended.
+    fn read_from_start(&mut self, channels: &mut Vec<Vec<f32>>, until: Option<usize>) -> Result<bool, Error> {
+        loop {
+            if until.is_some_and(|u| channels.first().is_some_and(|c| c.len() >= u)) {
+                return Ok(false);
+            }
+            let Some(packet) = self.next_packet()? else { return Ok(true) };
+            let Some(frames) = self.decode_packet(&packet)? else { continue };
+            if channels.len() < self.planes.len() {
+                let have = channels.first().map_or(0, Vec::len);
+                channels.resize_with(self.planes.len(), || vec![0.0; have]);
+            }
+            for (dst, src) in channels.iter_mut().zip(&self.planes) {
+                dst.extend_from_slice(&src[..frames.min(src.len())]);
+            }
+        }
+    }
+
+    /// Seeks to `span` and places its frames at their position in `channels`, which grow to
+    /// `len` frames. Answers where the file's samples stopped (`span.end`, or earlier where the
+    /// stream ended), `None` when the span starts past the end.
+    fn read_span(
+        &mut self,
+        channels: &mut Vec<Vec<f32>>,
+        span: std::ops::Range<usize>,
+        len: usize,
+    ) -> Result<Option<usize>, Error> {
+        use symphonia::core::formats::{SeekMode, SeekTo};
+        let to = SeekTo::Timestamp {
+            ts: symphonia::core::units::Timestamp::new(span.start as i64),
+            track_id: self.track_id,
+        };
+        match self.format.seek(SeekMode::Accurate, to) {
+            Ok(_) => {}
+            Err(SymphoniaError::SeekError(_)) => return Ok(None),
+            Err(e) => return Err(Error::Decode(e.to_string())),
+        }
+        self.decoder.reset();
+        let mut stop = span.start;
+        while let Some(packet) = self.next_packet()? {
+            let at = packet.pts.get().max(0) as usize;
+            if at >= span.end {
+                return Ok(Some(span.end));
+            }
+            let Some(frames) = self.decode_packet(&packet)? else { continue };
+            if channels.len() < self.planes.len() {
+                channels.resize_with(self.planes.len(), || vec![0.0; len]);
+            }
+            let (from, to) = (at.max(span.start), (at + frames).min(span.end));
+            for (dst, src) in channels.iter_mut().zip(&self.planes) {
+                if from < to && to <= src.len() + at {
+                    dst[from..to].copy_from_slice(&src[from - at..to - at]);
                 }
             }
-            // A corrupt packet is skipped; the rest of the stream is usually fine.
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(e) => return Err(decode_err(e.to_string())),
+            stop = stop.max(to);
         }
+        Ok(Some(stop))
     }
-    if channels.is_empty() || sample_rate == 0 {
-        return Err(decode_err("stream contains no audio".into()));
+
+    fn finish_whole(mut self) -> Result<Audio, Error> {
+        let mut channels = Vec::new();
+        self.read_from_start(&mut channels, None)?;
+        self.finish(channels, false)
     }
-    if mpeg {
-        // The sampler keeps the decoder's 16-bit output; items get it unrounded and unclipped.
-        for s in channels.iter_mut().flatten() {
-            *s = if sampler {
-                (*s * 32767.0).round().clamp(-32768.0, 32767.0) / 32768.0
-            } else {
-                *s * (32767.0 / 32768.0)
-            };
+
+    fn finish(self, mut channels: Vec<Vec<f32>>, sampler: bool) -> Result<Audio, Error> {
+        let sample_rate = self.rate.unwrap_or(0);
+        if channels.is_empty() || sample_rate == 0 {
+            return Err(Error::Decode("stream contains no audio".into()));
         }
+        if self.mpeg {
+            // The sampler keeps the decoder's 16-bit output; items get it unrounded and unclipped.
+            for s in channels.iter_mut().flatten() {
+                *s = if sampler {
+                    (*s * 32767.0).round().clamp(-32768.0, 32767.0) / 32768.0
+                } else {
+                    *s * (32767.0 / 32768.0)
+                };
+            }
+        }
+        Ok(Audio { sample_rate, channels })
     }
-    Ok(Audio { sample_rate, channels })
 }
 
 /// Decodes an EQ Match reference file: what [`decode`] reads and Ogg Opus, which Symphonia does

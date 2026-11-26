@@ -25,6 +25,7 @@ pub mod lv2;
 pub mod media;
 pub mod media_cache;
 pub mod media_info;
+pub mod media_reads;
 pub mod meter;
 pub mod midi_io;
 pub mod midi_sync;

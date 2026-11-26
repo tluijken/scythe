@@ -257,7 +257,8 @@ impl ScytheApp {
     pub fn with_devices(ctx: egui::Context, request: &scythe_engine::DeviceRequest, null_audio: bool) -> Self {
         let pool = Arc::new(
             MediaPool::with_resample(scythe_core::render_settings::ResampleMode::PLAYBACK)
-                .with_disk_cache(scythe_engine::media_cache::DiskCache::for_user()),
+                .with_disk_cache(scythe_engine::media_cache::DiskCache::for_user())
+                .with_background_peaks(),
         );
         let mut session = Session::new(Engine::start_offline(pool, request.sample_rate.unwrap_or(48_000)));
         session.no_input = request.no_input;
@@ -681,7 +682,8 @@ impl ScytheApp {
             if (rate != engine_rate || resample != pool.resample_mode())
                 && let Some((project, _)) = jobs.first()
             {
-                pool = Arc::new(scythe_session::render::load_media(project, rate, resample));
+                let all: Vec<_> = (0..jobs.len()).map(|i| ranges.get(i).copied().unwrap_or(range)).collect();
+                pool = Arc::new(scythe_session::render::load_media(project, rate, resample, &all));
             }
             let mut last = Ok(PathBuf::new());
             for (i, (project, path)) in jobs.into_iter().enumerate() {

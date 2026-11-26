@@ -474,11 +474,22 @@ fn render_mix(
     if range.is_empty() {
         return Err(BounceError::EmptyRange);
     }
-    let mut fx = FxRegistry::new(sample_rate);
-    fx.project_dir = project.path.as_deref().and_then(Path::parent).map(Into::into);
-    let graph = RenderGraph::build(project, pool, &mut MeterRegistry::default(), &mut fx, sample_rate);
+    let build = || {
+        let mut fx = FxRegistry::new(sample_rate);
+        fx.project_dir = project.path.as_deref().and_then(Path::parent).map(Into::into);
+        RenderGraph::build(project, pool, &mut MeterRegistry::default(), &mut fx, sample_rate)
+    };
+    let mut graph = build();
     let start = (range.start * sample_rate as f64).round() as i64;
     let total = (range.length() * sample_rate as f64).round() as i64;
+    let sr = sample_rate as f64;
+    let reads = ((start - graph.latency()) as f64 / sr, (start + total + graph.media_read_ahead()) as f64 / sr);
+    if !pool.covers(reads.0, reads.1) {
+        for e in pool.load_for_render(project, sample_rate, None) {
+            eprintln!("warning: {e}");
+        }
+        graph = build();
+    }
     let mut scratch = RenderScratch::new(project.tracks.len());
     let mut l = vec![0.0f32; RenderScratch::MAX_BLOCK];
     let mut r = vec![0.0f32; RenderScratch::MAX_BLOCK];

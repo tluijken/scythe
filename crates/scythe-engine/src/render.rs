@@ -1161,6 +1161,14 @@ impl RenderGraph {
         self.tracks.iter().map(|t| t.read_ahead).max().unwrap_or(0).max(master)
     }
 
+    /// How many frames past the block being rendered items' media is read: the plugin latency
+    /// downstream of a track and in take effects.
+    pub fn media_read_ahead(&self) -> i64 {
+        let take_fx =
+            |t: &RenderTrack| t.items.iter().filter_map(|i| i.take_fx.as_ref()).map(|c| c.chain.latency).max();
+        self.tracks.iter().map(|t| t.read_ahead + take_fx(t).unwrap_or(0)).max().unwrap_or(0)
+    }
+
     pub fn monitoring(&self) -> bool {
         self.tracks.iter().any(|t| t.monitor.is_some() || t.midi_input.is_some())
     }
