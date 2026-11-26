@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::convolve::Convolver;
+use crate::convolve::{Convolver, Kernel};
 use crate::fx::{Effect, ProcessContext};
 use crate::media::{decode_file, resample};
 
@@ -128,11 +128,10 @@ struct Response {
     sample_rate: u32,
 }
 
-/// The convolvers (not yet run) and the envelope built for a [`Response`].
+/// The transformed impulse response per channel and the envelope built for a [`Response`].
 #[derive(Clone)]
 struct Built {
-    left: Option<Convolver>,
-    right: Option<Convolver>,
+    kernels: Option<[Arc<Kernel>; 2]>,
     envelope: Vec<f32>,
     length: f64,
 }
@@ -177,6 +176,9 @@ pub struct IrSet {
 /// Stretches the impulse response's envelope is kept in, for the editor.
 pub const ENVELOPE_POINTS: usize = 200;
 
+/// Frames run through the convolvers at a time, in buffers on the stack.
+const CHUNK: usize = 256;
+
 /// How long the old and new impulse responses overlap when one replaces the other.
 const CROSSFADE_SECONDS: f64 = 0.02;
 
@@ -202,11 +204,15 @@ impl IrSet {
                 built
             }
         };
-        let Built { left, right, envelope, length } = built;
+        let Built { kernels, envelope, length } = built;
+        let [left, right] = match kernels {
+            Some([l, r]) => [Some(Convolver::with_kernel(l)), Some(Convolver::with_kernel(r))],
+            None => [None, None],
+        };
         Ok(Self { settings, left, right, envelope, length, chunk: Vec::new() })
     }
 
-    /// The convolvers for the file and generators of `key`, and the response's envelope.
+    /// The kernels for the file and generators of `key`, and the response's envelope.
     fn build(key: &Response) -> Result<Built, String> {
         let sample_rate = key.sample_rate;
         let file = match &key.file {
@@ -236,11 +242,12 @@ impl IrSet {
                 .collect();
             (peaks, l.len() as f64 / sample_rate as f64)
         });
-        let (left, right) = match ir {
-            Some([l, r]) => (Some(Convolver::new(&l)), Some(Convolver::new(&r))),
-            None => (None, None),
-        };
-        Ok(Built { left, right, envelope, length })
+        let kernels = ir.map(|[l, r]| {
+            let left = Kernel::new(&l);
+            let right = if r == l { left.clone() } else { Kernel::new(&r) };
+            [left, right]
+        });
+        Ok(Built { kernels, envelope, length })
     }
 
     /// The same impulse response (file and generators), whatever the gains.
@@ -252,12 +259,19 @@ impl IrSet {
         self.settings.ir == other.ir && self.settings.generators == other.generators
     }
 
-    fn run(&mut self, x: f32, channel: usize) -> f32 {
+    /// Replaces `out` with `input` played through the response with the dry and wet gains.
+    fn run(&mut self, input: &[f32], out: &mut [f32], channel: usize) {
         let (dry, wet) = (self.settings.dry, if self.settings.wet_muted { 0.0 } else { self.settings.wet });
         let conv = if channel == 0 { &mut self.left } else { &mut self.right };
         match conv {
-            Some(c) => x * dry + c.process_sample(x) * wet,
-            None => x * dry,
+            Some(c) => {
+                out.copy_from_slice(input);
+                c.process(out);
+                for (y, x) in out.iter_mut().zip(input) {
+                    *y = x * dry + *y * wet;
+                }
+            }
+            None => out.iter_mut().zip(input).for_each(|(y, x)| *y = x * dry),
         }
     }
 
@@ -429,20 +443,26 @@ impl Effect for ReaVerbCompat {
         self.receive();
         let len = self.fade_len as f32;
         let frames = left.len();
+        let mut new = [0.0f32; CHUNK];
+        let mut old = [0.0f32; CHUNK];
         for (ch, buf) in [left, right].into_iter().enumerate() {
-            let at = self.fading.as_ref().map_or(0, |(_, at)| *at);
-            for (k, s) in buf.iter_mut().enumerate() {
-                let x = *s;
-                let new = self.current.run(x, ch);
-                *s = match &mut self.fading {
-                    Some((old, _)) => {
-                        let old = old.run(x, ch);
-                        let t = ((at + k) as f32 / len).min(1.0);
-                        let w = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
-                        old + (new - old) * w
+            let mut at = self.fading.as_ref().map_or(0, |(_, at)| *at);
+            for chunk in buf.chunks_mut(CHUNK) {
+                let new = &mut new[..chunk.len()];
+                self.current.run(chunk, new, ch);
+                match &mut self.fading {
+                    Some((set, _)) => {
+                        let old = &mut old[..chunk.len()];
+                        set.run(chunk, old, ch);
+                        for (k, (s, (new, old))) in chunk.iter_mut().zip(new.iter().zip(old.iter())).enumerate() {
+                            let t = ((at + k) as f32 / len).min(1.0);
+                            let w = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                            *s = old + (new - old) * w;
+                        }
                     }
-                    None => new,
-                };
+                    None => chunk.copy_from_slice(new),
+                }
+                at += chunk.len();
             }
         }
         let n = frames;

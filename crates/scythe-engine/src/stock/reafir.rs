@@ -19,7 +19,7 @@
 
 use super::param;
 use crate::clap_host::ParamInfo;
-use crate::convolve::Convolver;
+use crate::convolve::{Convolver, Kernel};
 use crate::fx::{Effect, ProcessContext};
 
 const MAGIC: u32 = 0x129c;
@@ -149,14 +149,19 @@ impl Fir {
         }
         let ir = impulse_response(&state.points, state.fft, sample_rate);
         let ir: Vec<f32> = ir.iter().map(|h| h * state.gain).collect();
-        Ok(Self { chunk: chunk.to_vec(), filters: [Convolver::new(&ir), Convolver::new(&ir)], state, sample_rate })
+        Ok(Self { chunk: chunk.to_vec(), filters: filters(&ir), state, sample_rate })
     }
 
     fn rebuild(&mut self) {
         let ir = impulse_response(&self.state.points, self.state.fft, self.sample_rate);
         let ir: Vec<f32> = ir.iter().map(|h| h * self.state.gain).collect();
-        self.filters = [Convolver::new(&ir), Convolver::new(&ir)];
+        self.filters = filters(&ir);
     }
+}
+
+fn filters(ir: &[f32]) -> [Convolver; 2] {
+    let kernel = Kernel::new(ir);
+    [Convolver::with_kernel(kernel.clone()), Convolver::with_kernel(kernel)]
 }
 
 impl Fir {
@@ -252,10 +257,8 @@ impl Effect for Fir {
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], _ctx: &ProcessContext) {
         let [fl, fr] = &mut self.filters;
-        for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-            *l = fl.process_sample(*l);
-            *r = fr.process_sample(*r);
-        }
+        fl.process(left);
+        fr.process(right);
     }
 
     fn reset(&mut self) {
