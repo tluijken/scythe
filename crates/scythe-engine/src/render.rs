@@ -11,7 +11,7 @@ use scythe_core::{ChannelMode, Envelope, EnvelopeKind, Fade, FxSlot, HwOut, Proj
 use crate::chain::{BufferedChain, ChainInput, ChainIo, Channels, FxChain, MidiState};
 use crate::fx::{FxOwner, FxRegistry, ProcessContext};
 use crate::media::{AudioData, MediaPool};
-use rayon::prelude::*;
+use crate::workers::Workers;
 
 use crate::loudness::Loudness;
 use crate::meter::Meter;
@@ -1240,7 +1240,7 @@ impl RenderGraph {
         scratch: &mut RenderScratch,
         input: &LiveInput,
         sinks: &mut [Vec<f32>],
-        pool: &rayon::ThreadPool,
+        pool: &Workers,
         stop: &(dyn Fn() -> bool + Sync),
     ) {
         if self.ahead.is_none() {
@@ -1258,7 +1258,7 @@ impl RenderGraph {
         scratch: &mut RenderScratch,
         input: &LiveInput,
         mut part: Part,
-        pool: &rayon::ThreadPool,
+        pool: &Workers,
         parallel: bool,
         stop: &(dyn Fn() -> bool + Sync),
     ) {
@@ -1332,20 +1332,18 @@ impl RenderGraph {
                 let order = &level_order[..];
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 let bufs = TrackBufs(bufs.as_mut_ptr());
-                pool.install(|| {
-                    (0..order.len().min(pool.current_num_threads())).into_par_iter().with_max_len(1).for_each(|_| {
-                        while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            if stop() {
-                                continue;
-                            }
-                            // SAFETY: `order` names each track once and every index is taken
-                            // by one thread only, so no two threads reach the same buffers.
-                            let (l, r) = unsafe { bufs.get(i) };
-                            let started = Instant::now();
-                            self.process_track(i, start, &mut l[..n], &mut r[..n], input);
-                            self.tracks[i].meter.cpu.add(started);
+                pool.run(order.len() - 1, &|| {
+                    while let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if stop() {
+                            continue;
                         }
-                    });
+                        // SAFETY: `order` names each track once and every index is taken by
+                        // one thread only, so no two threads reach the same buffers.
+                        let (l, r) = unsafe { bufs.get(i) };
+                        let started = Instant::now();
+                        self.process_track(i, start, &mut l[..n], &mut r[..n], input);
+                        self.tracks[i].meter.cpu.add(started);
+                    }
                 });
             } else {
                 for &i in level_order.iter().filter(|_| !stop()) {
@@ -2472,7 +2470,7 @@ impl RenderGraph {
 /// threads", 0 for one per fast core.
 static AHEAD_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-type AheadPool = Option<(usize, std::sync::Arc<rayon::ThreadPool>)>;
+type AheadPool = Option<(usize, std::sync::Arc<Workers>)>;
 
 static AHEAD_POOL: std::sync::Mutex<AheadPool> = std::sync::Mutex::new(None);
 
@@ -2495,19 +2493,14 @@ pub fn set_ahead_threads(n: usize) {
     }
 }
 
-fn build_ahead_pool(n: usize) -> rayon::ThreadPool {
-    rayon::ThreadPoolBuilder::new()
-        .thread_name(|i| format!("scythe-ahead-{i}"))
-        .num_threads(n)
-        .start_handler(|_| crate::realtime::request_worker())
-        .build()
-        .expect("spawn anticipative render threads")
+fn build_ahead_pool(n: usize) -> Workers {
+    Workers::new(n, "scythe-ahead", crate::realtime::request_worker)
 }
 
 /// The threads that render tracks ahead of the playhead (anticipative FX). They run at normal
 /// priority: they work a render-ahead's length before the audio is due, so the callback and
 /// the track threads it waits on, being real-time, always come first.
-pub fn ahead_threads() -> std::sync::Arc<rayon::ThreadPool> {
+pub fn ahead_threads() -> std::sync::Arc<Workers> {
     let mut pool = AHEAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
     let (_, p) = pool.get_or_insert_with(|| {
         let n = ahead_thread_count();
@@ -2557,33 +2550,20 @@ fn fast_cores() -> Option<usize> {
 /// The threads tracks render on: for the audio thread, real-time ones; for offline renders,
 /// others at normal priority. A render runs its threads flat out without ever blocking, which
 /// at real-time priority would run into RealtimeKit's CPU-time limit and get every audio
-/// thread demoted. Neither is rayon's global pool: whatever else queues work there, such as
+/// thread demoted. Neither is shared with other work: whatever else queued there, such as
 /// converting media while a set loads, would hold up the audio callback behind it.
-fn track_threads() -> &'static rayon::ThreadPool {
+fn track_threads() -> &'static Workers {
     if crate::realtime::is_audio_thread() { live_threads() } else { offline_threads() }
 }
 
-fn live_threads() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .thread_name(|i| format!("scythe-tracks-{i}"))
-            .num_threads(track_thread_count())
-            .start_handler(|_| crate::realtime::request_helper())
-            .build()
-            .expect("spawn track render threads")
-    })
+fn live_threads() -> &'static Workers {
+    static POOL: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| Workers::new(track_thread_count(), "scythe-tracks", crate::realtime::request_helper))
 }
 
-fn offline_threads() -> &'static rayon::ThreadPool {
-    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .thread_name(|i| format!("scythe-render-{i}"))
-            .num_threads(track_thread_count())
-            .build()
-            .expect("spawn track render threads")
-    })
+fn offline_threads() -> &'static Workers {
+    static POOL: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| Workers::new(track_thread_count(), "scythe-render", || {}))
 }
 
 /// Plugin delay compensation. Working back from the master, each track's `read_ahead` is its
@@ -2827,10 +2807,10 @@ mod tests {
     fn ahead_thread_count_applies_to_a_running_pool() {
         set_ahead_threads(2);
         let old = ahead_threads();
-        assert_eq!(old.current_num_threads(), 2);
+        assert_eq!(old.threads(), 2);
         set_ahead_threads(3);
-        assert_eq!(ahead_threads().current_num_threads(), 3);
-        assert_eq!(old.current_num_threads(), 2);
+        assert_eq!(ahead_threads().threads(), 3);
+        assert_eq!(old.threads(), 2);
         set_ahead_threads(0);
     }
 

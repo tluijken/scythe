@@ -68,6 +68,7 @@ pub mod vst2;
 pub mod vst3_host;
 pub mod warp;
 pub mod wavcodec;
+mod workers;
 
 pub use cues::MarkerAction;
 pub use devices::DeviceRequest;
