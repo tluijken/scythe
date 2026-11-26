@@ -28,7 +28,7 @@ const TAB_HEIGHT: f32 = 640.0;
 const RT_PRIORITIES: [u32; 11] = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 99];
 
 /// The window's state while it is open: what the host offers and the choice not yet applied.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct AudioDeviceWindow {
     systems: Vec<String>,
     devices: Vec<DeviceEntry>,
@@ -43,6 +43,43 @@ pub struct AudioDeviceWindow {
     pub tab: Tab,
     /// The web UI page the QR code opens.
     page: WebPage,
+    /// What the audio hosts were last asked, until they answer.
+    probe: Probe,
+}
+
+/// What the audio hosts answered: the systems and devices (when asked for them) and what the
+/// chosen devices can be opened with.
+struct Probed {
+    listed: Option<(Vec<String>, Vec<DeviceEntry>)>,
+    outputs: Option<Capabilities>,
+    inputs: Option<Capabilities>,
+}
+
+/// What the steps of a question found so far: every host's devices, then the capabilities.
+#[derive(Default)]
+struct Found {
+    devices: Vec<DeviceEntry>,
+    outputs: Option<Capabilities>,
+    inputs: Option<Capabilities>,
+}
+
+/// A question to the audio hosts on the device thread: enumerating devices takes seconds with
+/// some drivers, which the window does not wait for. Asking again drops the earlier question,
+/// so an old answer never replaces a newer one.
+#[derive(Default)]
+struct Probe {
+    answer: Option<std::sync::mpsc::Receiver<Probed>>,
+    /// Held while the question stands; a question dropped before its turn on the device
+    /// thread is not asked at all.
+    _wanted: std::sync::Arc<()>,
+    /// Take the newly chosen device's own values once it answers (see [`Draft::adopt`]).
+    adopt: bool,
+}
+
+impl std::fmt::Debug for Probe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Probe").field("waiting", &self.answer.is_some()).field("adopt", &self.adopt).finish()
+    }
 }
 
 /// The preferences window's tabs.
@@ -209,28 +246,89 @@ pub fn default_note(app: &ScytheApp) -> Option<String> {
 impl AudioDeviceWindow {
     pub fn open(app: &ScytheApp) -> Self {
         let mut w = Self { draft: Draft::current(app), ..Default::default() };
-        w.systems = scythe_engine::devices::hosts();
-        w.devices = scythe_engine::devices::list();
         // A session on a silent clock opened no device on purpose (`--null-audio`); its window
         // opens none to ask either, until a device is chosen.
-        if !app.engine.info().host.is_empty() {
-            w.query();
-        }
+        let query = !app.engine.info().host.is_empty();
+        w.ask(&app.ctx, true, query, false);
         w
     }
 
-    fn refresh(&mut self) {
-        self.systems = scythe_engine::devices::hosts();
-        self.devices = scythe_engine::devices::list();
-        self.query();
+    fn refresh(&mut self, ctx: &egui::Context) {
+        self.ask(ctx, true, true, false);
     }
 
     /// What the chosen devices can be opened with; a device that is busy (often the one
-    /// playing) says nothing, and REAPER's values are offered.
-    fn query(&mut self) {
+    /// playing) says nothing, and REAPER's values are offered. With `adopt` the draft takes the
+    /// devices' own values once they answer.
+    fn query(&mut self, ctx: &egui::Context, adopt: bool) {
+        self.ask(ctx, false, true, adopt);
+    }
+
+    /// Asks the audio hosts on the device thread for the systems and devices (`list`) and what
+    /// the chosen devices offer (`query`), dropping any question still unanswered.
+    fn ask(&mut self, ctx: &egui::Context, list: bool, query: bool, adopt: bool) {
         let r = DeviceRequest { jack_start: None, ..self.draft.request(false) };
-        self.outputs = scythe_engine::devices::capabilities(&r, false).ok();
-        self.inputs = scythe_engine::devices::capabilities(&r, true).ok();
+        if adopt {
+            (self.outputs, self.inputs) = (None, None);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let wanted = std::sync::Arc::new(());
+        // One job per host and per capability query, so devices someone chose to open (queued
+        // first) wait for one host's answer at most, not for the whole enumeration.
+        let found = std::sync::Arc::new(std::sync::Mutex::new(Found::default()));
+        let step = |job: Box<dyn FnOnce(&mut Found) + Send>| {
+            let (still_wanted, found) = (std::sync::Arc::downgrade(&wanted), found.clone());
+            scythe_engine::devices::background(move || {
+                if still_wanted.upgrade().is_some() {
+                    job(&mut found.lock().unwrap_or_else(|e| e.into_inner()));
+                }
+            });
+        };
+        let systems = list.then(scythe_engine::devices::hosts);
+        for host in systems.iter().flatten().filter(|h| *h != scythe_engine::devices::DUMMY_HOST) {
+            let host = host.clone();
+            step(Box::new(move |f| f.devices.extend(scythe_engine::devices::host_devices(&host))));
+        }
+        if query {
+            let (out, inp) = (r.clone(), r);
+            step(Box::new(move |f| f.outputs = scythe_engine::devices::capabilities(&out, false).ok()));
+            step(Box::new(move |f| f.inputs = scythe_engine::devices::capabilities(&inp, true).ok()));
+        }
+        step(Box::new(move |f| {
+            let Found { devices, outputs, inputs } = std::mem::take(f);
+            let listed = systems.map(|systems| (systems, scythe_engine::devices::offer(devices)));
+            if tx.send(Probed { listed, outputs, inputs }).is_ok() {
+                ctx.request_repaint();
+            }
+        }));
+        self.probe = Probe { answer: Some(rx), _wanted: wanted, adopt };
+    }
+
+    /// Takes in what the audio hosts answered, when they have.
+    fn receive(&mut self) {
+        let Some(answer) = &self.probe.answer else { return };
+        let probed = match answer.try_recv() {
+            Ok(probed) => probed,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.probe.answer = None;
+                return;
+            }
+        };
+        if let Some((systems, devices)) = probed.listed {
+            (self.systems, self.devices) = (systems, devices);
+        }
+        (self.outputs, self.inputs) = (probed.outputs, probed.inputs);
+        if self.probe.adopt {
+            self.draft.adopt(self.outputs.as_ref(), self.inputs.as_ref());
+        }
+        self.probe = Probe::default();
+    }
+
+    /// Whether the audio hosts have not answered yet.
+    pub fn probing(&self) -> bool {
+        self.probe.answer.is_some()
     }
 }
 
@@ -242,8 +340,10 @@ pub fn toggle(app: &mut ScytheApp) {
 }
 
 pub fn show(app: &mut ScytheApp, ui: &mut Ui) {
+    switched(app);
     error_window(app, ui);
     let Some(mut state) = app.view.audio_device.take() else { return };
+    state.receive();
     let mut open = true;
     let height = ui.ctx().content_rect().height() - 140.0;
     scythe_window("audio-device", "Preferences", WindowKind::Dialog).default_width(WIDTH).show(
@@ -275,6 +375,28 @@ pub fn show(app: &mut ScytheApp, ui: &mut Ui) {
     }
 }
 
+/// Takes in how a switch begun by Apply or Retry went, once its devices opened: the device
+/// page shows a failure, or the error window when the page is closed.
+fn switched(app: &mut ScytheApp) {
+    let Some(outcome) = app.take_device_change() else { return };
+    match outcome {
+        Ok(()) => {
+            if let Some(w) = app.view.audio_device.as_mut() {
+                (w.error, w.map) = (None, None);
+            }
+            if !app.waiting_for_device() {
+                let info = app.engine.info();
+                let msg = format!("Audio: {} at {} Hz", info.name, info.sample_rate);
+                app.notify(msg);
+            }
+        }
+        Err(e) => match app.view.audio_device.as_mut() {
+            Some(w) => w.error = Some(e),
+            None => app.view.audio_error = Some(e),
+        },
+    }
+}
+
 /// REAPER's "Error opening devices" window: the device did not open at start, or stayed busy.
 fn error_window(app: &mut ScytheApp, ui: &mut Ui) {
     if let Some(e) = app.take_device_error() {
@@ -303,7 +425,7 @@ fn error_window(app: &mut ScytheApp, ui: &mut Ui) {
     }
     if retry {
         let request = app.engine.devices().clone();
-        match app.change_audio_device(request, false) {
+        match app.begin_audio_device_change(request, false) {
             Ok(()) => app.view.audio_error = None,
             Err(e) => app.view.audio_error = Some(e),
         }
@@ -450,6 +572,11 @@ fn device_page(app: &mut ScytheApp, ui: &mut Ui, state: &mut AudioDeviceWindow) 
         }
         state.draft.system = host;
     }
+    // In the row, so the page below does not move when the answer comes.
+    if state.probing() {
+        let at = pos2(r.left() + 272.0, r.center().y);
+        ui.painter().text(at, Align2::LEFT_CENTER, "Looking for audio devices…", theme::regular(11.0), TEXT_DIM);
+    }
     end_row(ui, r);
 
     let jack = system == Some(AudioSystem::Jack);
@@ -560,8 +687,7 @@ fn device_page(app: &mut ScytheApp, ui: &mut Ui, state: &mut AudioDeviceWindow) 
     let changed_device = (&before.system, &before.output, &before.input)
         != (&state.draft.system, &state.draft.output, &state.draft.input);
     if changed_device {
-        state.query();
-        state.draft.adopt(state.outputs.as_ref(), state.inputs.as_ref());
+        state.query(ui.ctx(), true);
     }
 
     ui.add_space(4.0);
@@ -596,6 +722,12 @@ fn device_page(app: &mut ScytheApp, ui: &mut Ui, state: &mut AudioDeviceWindow) 
     ui.add_space(4.0);
     let r = ui.allocate_space(vec2(ui.available_width(), 30.0)).1;
     let pill = |x: f32, w: f32| Rect::from_min_size(pos2(r.left() + x, r.top()), vec2(w, 28.0));
+    // Beside the buttons rather than above them, so they stay where they are while it shows.
+    if let Some(opening) = app.opening_devices() {
+        let device = opening.output.as_deref().or(opening.host.as_deref()).unwrap_or("the audio device");
+        let at = pos2(r.left() + 336.0, r.top() + 14.0);
+        ui.painter().text(at, Align2::LEFT_CENTER, format!("Opening {device}…"), theme::regular(11.0), YELLOW);
+    }
     if text_pill(ui, pill(0.0, 110.0), "Apply", theme::semibold(12.0), ACCENT, BG)
         .on_hover_text("Open these devices now; the project stays open")
         .clicked()
@@ -606,7 +738,7 @@ fn device_page(app: &mut ScytheApp, ui: &mut Ui, state: &mut AudioDeviceWindow) 
         .on_hover_text("Look for audio devices again")
         .clicked()
     {
-        state.refresh();
+        state.refresh(ui.ctx());
     }
     if text_pill(ui, pill(226.0, 100.0), "Reset", theme::semibold(12.0), RAISED, TEXT)
         .on_hover_text("Show what is playing now")
@@ -614,7 +746,7 @@ fn device_page(app: &mut ScytheApp, ui: &mut Ui, state: &mut AudioDeviceWindow) 
     {
         state.draft = Draft::current(app);
         state.error = None;
-        state.query();
+        state.query(ui.ctx(), false);
     }
 }
 
@@ -634,16 +766,8 @@ pub fn apply(app: &mut ScytheApp, state: &mut AudioDeviceWindow) {
         a.project_rate_override = Some(d.rate_override);
     });
     app.close_plugin_windows();
-    match app.change_audio_device(request, true) {
-        Ok(()) => {
-            state.error = None;
-            state.map = None;
-            if !app.waiting_for_device() {
-                let info = app.engine.info();
-                let msg = format!("Audio: {} at {} Hz", info.name, info.sample_rate);
-                app.notify(msg);
-            }
-        }
+    match app.begin_audio_device_change(request, true) {
+        Ok(()) => state.error = None,
         Err(e) => state.error = Some(e),
     }
 }

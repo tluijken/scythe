@@ -238,6 +238,12 @@ pub trait Effect: Send {
         true
     }
 
+    /// Whether it plays through the audio device of the engine it was made for (a hardware
+    /// insert), so another engine cannot take it over.
+    fn holds_device(&self) -> bool {
+        false
+    }
+
     /// Audio device outputs the effect writes to directly (hardware inserts), so the device
     /// opens with at least this many channels.
     fn device_outputs(&self) -> usize {
@@ -593,7 +599,9 @@ impl Drop for FxInstance {
         }
         let effect = self.effect.get_mut().unwrap_or_else(|e| e.into_inner());
         let effect = std::mem::replace(effect, Box::new(Released));
-        crate::plugin_thread::run(move || drop(effect));
+        // Queued, not waited for: a graph or an engine dropping many effects would otherwise
+        // wait on the plugin thread once for each.
+        crate::plugin_thread::spawn(move || drop(effect));
     }
 }
 
@@ -1246,6 +1254,12 @@ impl FxRegistry {
         });
     }
 
+    /// Forgets the instances that play through an engine's audio device, so the next chain
+    /// creates them for the engine this registry now serves.
+    pub(crate) fn forget_device_effects(&mut self) {
+        self.entries.retain(|_, e| !e.instance.as_ref().is_some_and(|i| i.with(|fx| fx.holds_device()) == Some(true)));
+    }
+
     /// Looks for JSFX in `paths` instead of the standard locations.
     pub fn set_jsfx_paths(&mut self, paths: Vec<PathBuf>) {
         self.jsfx_paths = std::sync::OnceLock::from(paths);
@@ -1342,7 +1356,7 @@ impl FxRegistry {
             Some(at) => Ok(cache.remove(at).1),
             None => {
                 drop(cache);
-                NamModel::load(path)
+                NamModel::load_cached(path)
             }
         }
     }

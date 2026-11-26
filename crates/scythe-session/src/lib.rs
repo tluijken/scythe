@@ -171,6 +171,17 @@ pub struct Session {
     /// A device switch waiting for its busy device: the devices to go back to when the wait
     /// ends without it, and whether to save the new choice once it opens.
     switching: Option<audio::Switch>,
+    /// A switch whose devices are opening on the device thread.
+    changing: Option<audio::Change>,
+    /// How the last switch begun without waiting went, for the window that asked for it.
+    change_outcome: Option<Result<(), String>>,
+    /// How the last switch for `audio.set_device` went, for the control pump holding its answer.
+    api_change_outcome: Option<Result<(), String>>,
+    /// Set while the control pump runs `audio.set_device`, whose answer it holds until the
+    /// switch is done rather than wait for the devices with the session held.
+    pub(crate) defer_api_switch: bool,
+    /// What a reopen the engine was asked for says when it fails.
+    reopen_note: &'static str,
     /// Why a device could not be opened, for the error window; taken by the window.
     device_error: Option<String>,
     /// Opens the devices a request names beside the current engine (a seam for tests).
@@ -246,6 +257,11 @@ impl Session {
             cpu_awake: None,
             audio_closed: false,
             switching: None,
+            changing: None,
+            change_outcome: None,
+            api_change_outcome: None,
+            defer_api_switch: false,
+            reopen_note: "The audio device did not open again",
             device_error: None,
             opener: audio::open_engine,
         };

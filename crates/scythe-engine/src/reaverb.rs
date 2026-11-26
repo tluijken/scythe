@@ -118,6 +118,49 @@ impl Generator {
     }
 }
 
+/// What an impulse response is built from: the file as it is on disk, the generators and the
+/// rate.
+#[derive(Clone, PartialEq)]
+struct Response {
+    file: Option<PathBuf>,
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    generators: Vec<Generator>,
+    sample_rate: u32,
+}
+
+/// The convolvers (not yet run) and the envelope built for a [`Response`].
+#[derive(Clone)]
+struct Built {
+    left: Option<Convolver>,
+    right: Option<Convolver>,
+    envelope: Vec<f32>,
+    length: f64,
+}
+
+impl Response {
+    /// Responses kept: reopening a project or changing the audio device recreates every
+    /// ReaVerb, and decoding and transforming the impulse responses again is most of that.
+    const KEPT: usize = 16;
+
+    fn built() -> std::sync::MutexGuard<'static, Vec<(Response, Built)>> {
+        static BUILT: Mutex<Vec<(Response, Built)>> = Mutex::new(Vec::new());
+        BUILT.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn cached(&self) -> Option<Built> {
+        Self::built().iter().find(|(k, _)| k == self).map(|(_, b)| b.clone())
+    }
+
+    fn keep(self, built: Built) {
+        let mut all = Self::built();
+        all.retain(|(k, _)| *k != self);
+        if all.len() >= Self::KEPT {
+            all.remove(0);
+        }
+        all.push((self, built));
+    }
+}
+
 /// An impulse response ready to play: the settings it was built from, a convolver per channel
 /// and its envelope for the editor.
 pub struct IrSet {
@@ -142,13 +185,33 @@ impl IrSet {
         if !settings.unsupported.is_empty() {
             return Err(format!("ReaVerb modules not supported yet: {}", settings.unsupported.join(", ")));
         }
-        let file = match &settings.ir {
-            Some(path) => {
-                let resolved = match (path.is_absolute(), project_dir) {
-                    (false, Some(dir)) => dir.join(path),
-                    _ => path.clone(),
-                };
-                let audio = decode_file(&resolved).map_err(|e| format!("impulse response: {e}"))?;
+        let resolved = settings.ir.as_ref().map(|path| match (path.is_absolute(), project_dir) {
+            (false, Some(dir)) => dir.join(path),
+            _ => path.clone(),
+        });
+        let stamp = resolved.as_deref().map(|p| {
+            let meta = std::fs::metadata(p).ok();
+            (meta.as_ref().and_then(|m| m.modified().ok()), meta.map_or(0, |m| m.len()))
+        });
+        let key = Response { file: resolved, stamp, generators: settings.generators.clone(), sample_rate };
+        let built = match Response::cached(&key) {
+            Some(built) => built,
+            None => {
+                let built = Self::build(&key)?;
+                Response::keep(key, built.clone());
+                built
+            }
+        };
+        let Built { left, right, envelope, length } = built;
+        Ok(Self { settings, left, right, envelope, length, chunk: Vec::new() })
+    }
+
+    /// The convolvers for the file and generators of `key`, and the response's envelope.
+    fn build(key: &Response) -> Result<Built, String> {
+        let sample_rate = key.sample_rate;
+        let file = match &key.file {
+            Some(resolved) => {
+                let audio = decode_file(resolved).map_err(|e| format!("impulse response: {e}"))?;
                 let audio = if audio.sample_rate == sample_rate {
                     audio
                 } else {
@@ -160,7 +223,7 @@ impl IrSet {
             }
             None => None,
         };
-        let ir = settings.generators.iter().fold(file, |ir, g| Some(g.apply(ir, sample_rate)));
+        let ir = key.generators.iter().fold(file, |ir, g| Some(g.apply(ir, sample_rate)));
         let (envelope, length) = ir.as_ref().map_or((Vec::new(), 0.0), |[l, r]| {
             let per = l.len().div_ceil(ENVELOPE_POINTS).max(1);
             let peaks = l
@@ -177,7 +240,7 @@ impl IrSet {
             Some([l, r]) => (Some(Convolver::new(&l)), Some(Convolver::new(&r))),
             None => (None, None),
         };
-        Ok(Self { settings, left, right, envelope, length, chunk: Vec::new() })
+        Ok(Built { left, right, envelope, length })
     }
 
     /// The same impulse response (file and generators), whatever the gains.

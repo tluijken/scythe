@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::clap_host::ParamInfo;
 use crate::eel::{Code, Machine, Vars, compile};
@@ -288,6 +289,61 @@ fn blocks(position: i64, n: usize) -> impl Iterator<Item = (usize, usize)> {
     })
 }
 
+/// A JSFX program compiled from its sections' sources, in the order they run.
+struct Compiled {
+    sources: Vec<(&'static str, String)>,
+    vars: Vars,
+    sections: Vec<(&'static str, Code)>,
+    errors: Vec<String>,
+}
+
+impl Compiled {
+    /// Programs kept: compiling a long effect (the loudness meter) takes milliseconds, and
+    /// opening a project creates every instance of it again.
+    const KEPT: usize = 16;
+
+    /// The program for `sources`, compiled again only when none compiled lately has the same
+    /// sources; every instance gets variables of its own.
+    fn of(sources: Vec<(&'static str, String)>) -> Self {
+        static COMPILED: Mutex<Vec<Compiled>> = Mutex::new(Vec::new());
+        let cache = || COMPILED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = cache().iter().find(|c| c.sources == sources) {
+            return c.copy();
+        }
+        let compiled = Self::compile(sources);
+        let mut all = cache();
+        all.retain(|c| c.sources != compiled.sources);
+        if all.len() >= Self::KEPT {
+            all.remove(0);
+        }
+        all.push(compiled.copy());
+        compiled
+    }
+
+    fn compile(sources: Vec<(&'static str, String)>) -> Self {
+        let mut vars = Vars::default();
+        let mut functions = HashMap::new();
+        let mut sections = Vec::new();
+        let mut errors = Vec::new();
+        for (name, src) in &sources {
+            match compile(src, &mut vars, &mut functions) {
+                Ok(code) => sections.push((*name, code)),
+                Err(e) => errors.push(format!("@{name}: {e}")),
+            }
+        }
+        Self { sources, vars, sections, errors }
+    }
+
+    fn copy(&self) -> Self {
+        Self {
+            sources: self.sources.clone(),
+            vars: self.vars.detached(),
+            sections: self.sections.clone(),
+            errors: self.errors.clone(),
+        }
+    }
+}
+
 /// A running JSFX.
 pub struct JsfxEffect {
     pub script: Script,
@@ -327,20 +383,16 @@ impl JsfxEffect {
     /// Compiles `script` and runs `@init` and `@slider` with `values` (one per slider, `None`
     /// for the default).
     pub fn new(script: Script, values: &[Option<f64>], sample_rate: u32) -> Result<Self, String> {
-        let mut vars = Vars::default();
-        let mut functions = HashMap::new();
-        let mut sections: HashMap<&str, Vec<Code>> = HashMap::new();
-        let mut compile_errors = Vec::new();
         let all: Vec<&HashMap<String, String>> = script.imported.iter().chain([&script.sections]).collect();
-        for name in ["init", "slider", "block", "sample", "serialize", "gfx"] {
-            for secs in &all {
-                if let Some(src) = secs.get(name) {
-                    match compile(src, &mut vars, &mut functions) {
-                        Ok(code) => sections.entry(name).or_default().push(code),
-                        Err(e) => compile_errors.push(format!("@{name}: {e}")),
-                    }
-                }
-            }
+        let sources: Vec<(&'static str, String)> = ["init", "slider", "block", "sample", "serialize", "gfx"]
+            .into_iter()
+            .flat_map(|name| all.iter().filter_map(move |secs| secs.get(name).map(|src| (name, src.clone()))))
+            .collect();
+        let Compiled { vars, sections: compiled, errors: compile_errors, .. } = Compiled::of(sources);
+        let mut vars = vars;
+        let mut sections: HashMap<&str, Vec<Code>> = HashMap::new();
+        for (name, code) in compiled {
+            sections.entry(name).or_default().push(code);
         }
         let slider_vars = script.sliders.iter().map(|s| vars.slot(&s.var)).collect();
         let values = script
@@ -841,6 +893,26 @@ mod tests {
         };
         fx.process(&mut l, &mut r, &ctx);
         assert!((l[0] - 0.1).abs() < 1e-6 && r[3] == -0.5);
+    }
+
+    #[test]
+    fn a_program_compiled_before_runs_as_one_compiled_anew_with_its_own_variables() {
+        let text = "desc:cache\n@init\nphase = 0.25; s = \"lit\"; #named = \"x\";\n\
+                    @sample\nphase += 0.01; spl0 = sin(phase) + strlen(s); spl1 = phase;\n";
+        let (_, sections) = split_sections(text);
+        let run = |fx: &mut JsfxEffect| {
+            let (mut l, mut r) = (vec![0.0f32; 64], vec![0.0f32; 64]);
+            fx.process(&mut l, &mut r, &playing());
+            (l, r)
+        };
+        let script = Script { sections, ..Default::default() };
+        let mut first = JsfxEffect::new(script.clone(), &[], 48000).unwrap();
+        let out = run(&mut first);
+        let mut second = JsfxEffect::new(script.clone(), &[], 48000).unwrap();
+        assert_eq!(run(&mut second), out, "the cached program plays the same");
+        let mut third = JsfxEffect::new(script, &[], 48000).unwrap();
+        run(&mut first);
+        assert_eq!(run(&mut third), out, "instances do not share their variables");
     }
 
     fn playing() -> ProcessContext<'static> {

@@ -27,8 +27,9 @@ struct Thread {
     native_id: u32,
 }
 
+static THREAD: OnceLock<Thread> = OnceLock::new();
+
 fn thread() -> &'static Thread {
-    static THREAD: OnceLock<Thread> = OnceLock::new();
     THREAD.get_or_init(|| {
         let (jobs, rx) = channel::<Job>();
         let (ready, started) = sync_channel(1);
@@ -107,6 +108,14 @@ pub fn spawn(f: impl FnOnce() + Send + 'static) {
         f();
     } else {
         submit(Box::new(f));
+    }
+}
+
+/// Waits until the plugin thread has run the work queued with [`spawn`] so far, such as
+/// destroying effects that were dropped: before the process exits, which would skip it.
+pub fn flush() {
+    if THREAD.get().is_some() {
+        run(|| {});
     }
 }
 

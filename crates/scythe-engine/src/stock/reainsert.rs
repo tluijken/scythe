@@ -136,6 +136,10 @@ fn channel_value(c: i32) -> (f64, String) {
 }
 
 impl Effect for Insert {
+    fn holds_device(&self) -> bool {
+        self.hardware.is_some()
+    }
+
     fn params(&mut self) -> Vec<ParamInfo> {
         vec![
             param(0, "Delay compensation (frames)", 0.0, MAX_DELAY, 0.0, false),

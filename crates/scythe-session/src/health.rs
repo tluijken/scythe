@@ -14,6 +14,7 @@ impl Session {
     /// Follows the engine's device watch: tells the user when the device is lost (the session
     /// plays on silently) and reopens the inputs when it is back.
     pub(crate) fn watch_device(&mut self) {
+        self.finish_audio_device_change();
         self.retry_busy_device();
         match self.engine.maintain() {
             Some(DeviceEvent::Lost(reason)) => {
@@ -23,6 +24,8 @@ impl Session {
                 self.notify(format!("Audio device {name} is back"));
                 self.sync();
             }
+            Some(DeviceEvent::Reopened(_)) => self.sync(),
+            Some(DeviceEvent::ReopenFailed(e)) => self.notify(format!("{}: {e}", self.reopen_note)),
             None => {}
         }
         if self.load_window.1.elapsed() >= PEAK_WINDOW {

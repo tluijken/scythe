@@ -9,6 +9,7 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 
 const P: usize = 128;
 
+#[derive(Clone)]
 pub struct Convolver {
     head: Vec<f32>,
     /// Spectra of the impulse response partitions after the first.

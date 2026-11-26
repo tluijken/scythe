@@ -3,7 +3,7 @@
 //! stacked layer arrays of dilated convolutions with a residual stream, a conditioning input
 //! (the dry signal) mixed into every layer and a summed head.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -124,6 +124,7 @@ impl Dense {
     }
 }
 
+#[derive(Clone)]
 struct Layer {
     dilation: usize,
     /// One matrix per kernel tap; tap `k` reads the input `dilation * (kernel - 1 - k)` samples back.
@@ -133,6 +134,7 @@ struct Layer {
     one_by_one: Dense,
 }
 
+#[derive(Clone)]
 struct LayerArray {
     config: ArrayConfig,
     activation: Activation,
@@ -343,6 +345,7 @@ fn tanh(x: f32) -> f32 {
     ((1.0 - e) / (1.0 + e)).copysign(x)
 }
 
+#[derive(Clone)]
 pub struct NamModel {
     arrays: Vec<LayerArray>,
     head_scale: f32,
@@ -358,6 +361,29 @@ pub struct NamModel {
 impl NamModel {
     pub fn load(path: &Path) -> Result<Self, NamError> {
         Self::from_json(&std::fs::read(path)?)
+    }
+
+    /// [`NamModel::load`], copying a model parsed earlier from the file as it still is: a
+    /// project opened again or moved to another audio device recreates every amp, and parsing
+    /// the weights is most of that.
+    pub fn load_cached(path: &Path) -> Result<Self, NamError> {
+        const KEPT: usize = 16;
+        type Parsed = Vec<(PathBuf, (Option<std::time::SystemTime>, u64), NamModel)>;
+        static PARSED: Mutex<Parsed> = Mutex::new(Vec::new());
+        let meta = std::fs::metadata(path)?;
+        let stamp = (meta.modified().ok(), meta.len());
+        let cached = |p: &Parsed| p.iter().find(|(f, s, _)| f == path && *s == stamp).map(|e| e.2.clone());
+        if let Some(model) = cached(&PARSED.lock().unwrap_or_else(|e| e.into_inner())) {
+            return Ok(model);
+        }
+        let model = Self::load(path)?;
+        let mut parsed = PARSED.lock().unwrap_or_else(|e| e.into_inner());
+        parsed.retain(|(f, _, _)| f != path);
+        if parsed.len() >= KEPT {
+            parsed.remove(0);
+        }
+        parsed.push((path.to_owned(), stamp, model.clone()));
+        Ok(model)
     }
 
     pub fn from_json(json: &[u8]) -> Result<Self, NamError> {

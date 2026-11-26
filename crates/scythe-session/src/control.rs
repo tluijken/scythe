@@ -77,6 +77,9 @@ pub struct ControlPump {
     health_at: Instant,
     agents: (u64, Option<crate::agents::AgentUndo>),
     agents_at: Instant,
+    /// The answer to an `audio.set_device` whose devices are still opening; later commands
+    /// wait for it, as they would have waited for the switch itself.
+    held: Option<Reply>,
 }
 
 /// A connected pair. `wake` is called when a command is queued, so a UI that sleeps between
@@ -96,6 +99,7 @@ pub fn channel(wake: Waker, sink: EventSink) -> (ControlHandle, ControlPump) {
         health_at: due,
         agents: (0, None),
         agents_at: due,
+        held: None,
     };
     (ControlHandle { tx, wake }, pump)
 }
@@ -105,8 +109,10 @@ impl ControlPump {
     /// every frame.
     pub fn pump(&mut self, session: &mut Session) -> usize {
         let mut ran = 0;
-        while let Ok(request) = self.rx.try_recv() {
-            Self::run(session, request);
+        while self.answer_held(session)
+            && let Ok(request) = self.rx.try_recv()
+        {
+            self.run(session, request);
             ran += 1;
         }
         self.publish(session);
@@ -115,16 +121,41 @@ impl ControlPump {
 
     /// Waits up to `timeout` for a command, then pumps. For a loop without a UI to pace it.
     pub fn wait(&mut self, session: &mut Session, timeout: Duration) {
-        match self.rx.recv_timeout(timeout) {
-            Ok(request) => Self::run(session, request),
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+        if self.held.is_none() {
+            match self.rx.recv_timeout(timeout) {
+                Ok(request) => self.run(session, request),
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+            }
+        } else {
+            std::thread::sleep(timeout.min(Duration::from_millis(10)));
         }
         self.pump(session);
     }
 
-    fn run(session: &mut Session, request: Request) {
+    /// `audio.set_device` begins the switch and its answer waits here for the devices, so the
+    /// session is not held while a driver opens them (the window waits for the session).
+    fn run(&mut self, session: &mut Session, request: Request) {
+        let switch = matches!(request.command, Command::Audio(crate::api::audio::AudioCommand::SetDevice { .. }));
+        session.defer_api_switch = switch;
         let answer = access::run(session, &request.scope, request.command);
-        (request.reply)(answer);
+        session.defer_api_switch = false;
+        if switch && answer.is_ok() && session.api_device_change_pending() {
+            self.held = Some(request.reply);
+        } else {
+            (request.reply)(answer);
+        }
+    }
+
+    /// Answers a held `audio.set_device` once its switch is done; whether no answer is held.
+    fn answer_held(&mut self, session: &mut Session) -> bool {
+        if self.held.is_none() {
+            return true;
+        }
+        let Some(outcome) = session.take_api_device_change() else { return false };
+        if let Some(reply) = self.held.take() {
+            reply(crate::api::audio::switched(session, outcome));
+        }
+        true
     }
 
     fn publish(&mut self, session: &mut Session) {
@@ -214,4 +245,41 @@ fn same_state(a: &TransportState, b: &TransportState) -> bool {
         && a.metronome_outputs == b.metronome_outputs
         && CountInState { position: None, ..a.count_in.clone() }
             == CountInState { position: None, ..b.count_in.clone() }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    type Answers = Arc<Mutex<Vec<(&'static str, Result<Value, ApiError>)>>>;
+
+    #[test]
+    fn a_device_switch_is_answered_once_done_and_the_commands_after_it_wait_for_it() {
+        let pool = Arc::new(scythe_engine::MediaPool::default());
+        let mut session = Session::new(scythe_engine::Engine::start_offline(pool, 48_000));
+        let (handle, mut pump) = channel(Arc::new(|| {}), Arc::new(|_| {}));
+        let answers: Answers = Arc::default();
+        let send = |name: &'static str, command: Value| {
+            let answers = answers.clone();
+            let command = serde_json::from_value(command).unwrap();
+            handle.send(command, move |a| answers.lock().unwrap().push((name, a)));
+        };
+        send("switch", serde_json::json!({"cmd": "audio.set_device", "system": "Dummy", "sample_rate": 44100}));
+        send("after", serde_json::json!({"cmd": "track.add", "name": "Bass"}));
+        pump.pump(&mut session);
+        assert!(answers.lock().unwrap().is_empty(), "the switch is answered once its devices open");
+        let started = Instant::now();
+        while answers.lock().unwrap().len() < 2 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+            session.poll();
+            pump.pump(&mut session);
+        }
+        let answers = answers.lock().unwrap();
+        assert_eq!(answers.iter().map(|a| a.0).collect::<Vec<_>>(), ["switch", "after"]);
+        let state = answers[0].1.as_ref().expect("the switch succeeds");
+        assert_eq!(state["sample_rate"], 44_100, "{state}");
+        assert_eq!(session.engine.sample_rate(), 44_100);
+    }
 }

@@ -12,6 +12,10 @@ use crate::ui::widgets::{self, Icon, switch, text_pill};
 
 const ROW_H: f32 = 50.0;
 
+fn settings_of(app: &mut ScytheApp, id: TrackId) -> scythe_core::Track {
+    app.track_settings(id).expect("the inspected track exists")
+}
+
 fn track_card(app: &mut ScytheApp, ui: &mut Ui, rect: Rect) {
     let painter = ui.painter().clone();
     let Some(track_id) = app.sel.track.filter(|t| app.project.track(*t).is_some()) else {
@@ -20,7 +24,7 @@ fn track_card(app: &mut ScytheApp, ui: &mut Ui, rect: Rect) {
         painter.text(r.center(), Align2::CENTER_CENTER, "Select a track to inspect it", theme::regular(13.0), TEXT_DIM);
         return;
     };
-    let track = app.project.track(track_id).unwrap().clone();
+    let track = settings_of(app, track_id);
     let index = app.project.track_index(track_id).unwrap();
     let color = track_color(track.color);
 
@@ -168,7 +172,7 @@ fn track_card(app: &mut ScytheApp, ui: &mut Ui, rect: Rect) {
     let parent = app.project.folder_parents()[index].map(|p| app.project.tracks[p].name.clone());
     let sub = match parent {
         Some(p) => format!("Track {} · in folder {p}", index + 1),
-        None => format!("Track {} · {} items", index + 1, track.items.len()),
+        None => format!("Track {} · {} items", index + 1, app.project.tracks[index].items.len()),
     };
     let room = auto_pill.left() - badge.right() - 20.0;
     let sub =
@@ -291,7 +295,7 @@ fn installed_plugins(app: &ScytheApp) -> (Vec<Installed>, Option<scythe_engine::
 }
 
 fn fx_tab(app: &mut ScytheApp, ui: &mut Ui, painter: &egui::Painter, inner: Rect, y: &mut f32, track_id: TrackId) {
-    let track = app.project.track(track_id).unwrap().clone();
+    let track = settings_of(app, track_id);
     let frozen = scythe_core::freeze::levels(&track);
     if frozen > 0 {
         let r = Rect::from_min_size(pos2(inner.left(), *y), vec2(inner.width(), 32.0));
@@ -1107,7 +1111,7 @@ fn envelopes_tab(
     y: &mut f32,
     track_id: TrackId,
 ) {
-    let track = app.project.track(track_id).unwrap().clone();
+    let track = settings_of(app, track_id);
     for kind in EnvelopeKind::ALL {
         let env = track.envelope(kind);
         let r = Rect::from_min_size(pos2(inner.left(), *y), vec2(inner.width(), ROW_H));
@@ -1321,7 +1325,7 @@ fn split_plugin_name(full: &str) -> (String, String) {
 }
 
 fn sends_tab(app: &mut ScytheApp, ui: &mut Ui, painter: &egui::Painter, inner: Rect, y: &mut f32, track_id: TrackId) {
-    let track = app.project.track(track_id).unwrap().clone();
+    let track = settings_of(app, track_id);
     // Hardware MIDI output: click cycles through none and every output port.
     painter.text(pos2(inner.left(), *y + 12.0), Align2::LEFT_CENTER, "MIDI out", theme::semibold(12.0), TEXT_DIM);
     let outputs: Vec<u8> = app.midi_devices.outputs.iter().filter(|p| p.present).map(|p| p.number).collect();

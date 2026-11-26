@@ -693,7 +693,12 @@ fn track_rows(app: &mut ScytheApp, ui: &mut Ui, rows: Rect, axis: TimeAxis, clip
         if layout.heights[i] <= 0.0 || row.bottom() < rows.top() || row.top() > rows.bottom() {
             continue;
         }
-        let track = app.project.tracks[i].clone();
+        // Fixed lanes count themselves from the items; other rows draw their items by id.
+        let track = if app.project.tracks[i].fixed_lanes {
+            app.project.tracks[i].clone()
+        } else {
+            app.track_settings(app.project.tracks[i].id).expect("the row's track")
+        };
         let row_h = if shows[i] == RowShow::Small { layout.heights[i] } else { track_height(app, &track) };
         let selected = app.is_track_selected(track.id);
         let audible = routing.heard(i);
@@ -860,9 +865,12 @@ fn track_rows(app: &mut ScytheApp, ui: &mut Ui, rows: Rect, axis: TimeAxis, clip
         }
 
         let dim = !audible || (any_solo && !track.solo && !audible);
-        for item in track.items.iter().filter(|i| drawn.insert(i.id)) {
-            let silent = !track.lane_plays(item.lane());
-            draw_item(app, ui, &lane_painter, lane, axis, track.id, item.id, color, dim || silent);
+        let items: Vec<(ItemId, usize)> = app.project.track(track.id).map_or_else(Vec::new, |t| {
+            t.items.iter().filter(|it| drawn.insert(it.id)).map(|it| (it.id, it.lane())).collect()
+        });
+        for (id, item_lane) in items {
+            let silent = !track.lane_plays(item_lane);
+            draw_item(app, ui, &lane_painter, lane, axis, track.id, id, color, dim || silent);
         }
         crate::ui::comp::track_lanes(app, ui, &lane_painter, lane, &|t| axis.x(t), &|x| axis.t(x), track.id);
         if let Some(rec) = app.recording.as_ref().filter(|r| r.tracks.contains(&track.id)) {
@@ -1013,12 +1021,12 @@ fn draw_item(
     dim: bool,
 ) {
     let Some((_, item)) = app.project.find_item(id) else { return };
-    let item = item.clone();
     let x0 = axis.x(item.position);
     let x1 = axis.x(item.end());
     if x1 < lane.left() || x0 > lane.right() {
         return;
     }
+    let Some(item) = app.item_view(id) else { return };
     let (top, bottom) = match item.ypos {
         Some((t, h)) if h > 0.0 && h < 1.0 => {
             let y = |f: f64| lane.top() + 2.0 + f as f32 * (lane.height() - 4.0);
@@ -1120,7 +1128,7 @@ fn draw_item(
                 });
             }
             None if app.view.inline_midi.contains(&item.id) => {}
-            None if let Some(notes) = app.midi_notes(&item) => {
+            None if let Some(notes) = app.item_midi_notes(id) => {
                 draw_midi(&item_painter, wave.expand2(vec2(0.0, 10.0)), axis, &notes, color.gamma_multiply(fade));
             }
             None if take.source.file().is_none() => {

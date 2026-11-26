@@ -42,6 +42,9 @@ struct Shell {
     /// blocks the window until answered.
     scripts: Vec<PathBuf>,
     profile: Option<FrameProfile>,
+    /// Until the devices chosen at start are open (on the device thread, while the window comes
+    /// up): whether `--play` waits to start playback then.
+    starting: Option<bool>,
 }
 
 /// Frames per second and the time `ui` takes, printed every second when `SCYTHE_UI_PROFILE`
@@ -85,6 +88,20 @@ impl eframe::App for Shell {
         let ctx = ui.ctx().clone();
         self.app.session.acquire();
         self.app.poll();
+        if self.app.opening_devices().is_none()
+            && let Some(play) = self.starting.take()
+        {
+            let info = self.app.engine.info();
+            eprintln!(
+                "audio: {} @ {} Hz{}",
+                info.name,
+                info.sample_rate,
+                info.fallback_reason.as_ref().map(|r| format!(" (fallback: {r})")).unwrap_or_default()
+            );
+            if play {
+                self.app.toggle_play();
+            }
+        }
         let active = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         self.app.idle_audio(active);
         if ctx.cumulative_frame_nr() > 0 {
@@ -276,7 +293,9 @@ fn main() -> eframe::Result {
         Some(scythe_core::TimeRange::new(a.parse().ok()?, b.parse().ok()?))
     });
     if args.iter().any(|a| a == "--headless") {
-        std::process::exit(scythe_server::headless::main_with_args(&args));
+        let code = scythe_server::headless::main_with_args(&args);
+        scythe_engine::plugin_thread::flush();
+        std::process::exit(code);
     }
     let control = match control_config(&args) {
         Ok(c) => c,
@@ -329,6 +348,7 @@ fn main() -> eframe::Result {
         for (queued, e) in &run.failed {
             eprintln!("{}: {e}", queued.display());
         }
+        scythe_engine::plugin_thread::flush();
         std::process::exit(if run.failed.is_empty() { 0 } else { 1 });
     }
     if args.iter().any(|a| a == "--render-project") {
@@ -336,7 +356,9 @@ fn main() -> eframe::Result {
             eprintln!("--render-project needs a project file");
             std::process::exit(2);
         };
-        match scythe_session::render::render_project_file(path) {
+        let rendered = scythe_session::render::render_project_file(path);
+        scythe_engine::plugin_thread::flush();
+        match rendered {
             Ok(_) => std::process::exit(0),
             Err(e) => {
                 eprintln!("render failed: {e}");
@@ -353,7 +375,9 @@ fn main() -> eframe::Result {
             let (a, b) = v.split_once('-')?;
             Some(scythe_core::TimeRange::new(a.parse().ok()?, b.parse().ok()?))
         });
-        match render_headless(path, std::path::Path::new(out), range) {
+        let rendered = render_headless(path, std::path::Path::new(out), range);
+        scythe_engine::plugin_thread::flush();
+        match rendered {
             Ok(()) => std::process::exit(0),
             Err(e) => {
                 eprintln!("render failed: {e}");
@@ -373,7 +397,7 @@ fn main() -> eframe::Result {
             .with_icon(app_icon()),
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "Scythe",
         options,
         Box::new(move |cc| {
@@ -393,19 +417,10 @@ fn main() -> eframe::Result {
                 None if demo => app.load_demo(),
                 None => {}
             }
-            let info = app.engine.info();
-            eprintln!(
-                "audio: {} @ {} Hz{}",
-                info.name,
-                info.sample_rate,
-                info.fallback_reason.as_ref().map(|r| format!(" (fallback: {r})")).unwrap_or_default()
-            );
             if view.is_some() {
                 app.view.fit = view;
             }
-            if play {
-                app.toggle_play();
-            }
+            let starting = Some(play);
             app.session.script_runner = Some(crate::script_host::control_runner());
             let doorbell = pump::doorbell(&app.session);
             let control = if control_from_command_line {
@@ -454,9 +469,11 @@ fn main() -> eframe::Result {
             );
             app.session.release();
             let profile = FrameProfile::from_env();
-            Ok(Box::new(Shell { _pump: pump, _control: control, _hotspot: hotspot, app, scripts, profile }))
+            Ok(Box::new(Shell { _pump: pump, _control: control, _hotspot: hotspot, app, scripts, profile, starting }))
         }),
-    )
+    );
+    scythe_engine::plugin_thread::flush();
+    result
 }
 
 #[cfg(test)]

@@ -333,7 +333,7 @@ fn strip(
     let db = format!("{} dB", format_db(volume));
     painter.text(pos2(r.center().x, r.bottom() - 14.0), Align2::CENTER_CENTER, db, theme::mono(12.0), TEXT);
     if let StripTarget::Track(id) = target
-        && let Some(t) = app.project.track(id).cloned()
+        && let Some(t) = app.track_settings(id)
     {
         // Stacked right of the meters, clear of the dB readout.
         let corner = |left: bool| {

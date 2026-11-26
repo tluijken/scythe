@@ -778,6 +778,24 @@ impl Vars {
         }
     }
 
+    /// A copy of the variables, values and strings that shares nothing with these, for another
+    /// instance of the same program.
+    pub fn detached(&self) -> Self {
+        let copy = Self {
+            index: self.index.clone(),
+            values: Arc::new(Cells::new(VAR_SHIFT, MAX_VARS)),
+            strings: Arc::new(Mutex::new(lock(&self.strings).clone())),
+            named: self.named.clone(),
+        };
+        for i in 0..self.index.len() {
+            let v = self.at(i);
+            if v.to_bits() != 0 {
+                copy.put(i, v);
+            }
+        }
+        copy
+    }
+
     /// The same variables, values and strings, for a machine on another thread.
     pub fn share(&self) -> Self {
         Self {
@@ -1021,7 +1039,7 @@ impl Resolver<'_> {
 
 /// A compiled section.
 #[derive(Debug, Clone)]
-pub struct Code(Node);
+pub struct Code(Arc<Node>);
 
 /// Compiles `src` against `vars`; functions defined in earlier sections are passed in and the
 /// ones defined here are added.

@@ -244,6 +244,8 @@ impl Session {
         self.sample_performance();
         self.autosave();
         self.handle_marker_actions();
+        // Files finish loading in bursts: the graph is rebuilt once for all that came in.
+        let (mut loaded, mut stretched) = (false, false);
         while let Ok(msg) = self.loader_rx.try_recv() {
             match msg {
                 LoaderMsg::Loaded { path, result, place } => {
@@ -261,15 +263,14 @@ impl Session {
                                 });
                                 self.select = Some(Selection { track: Some(track), item: Some(id) });
                             }
-                            self.engine.sync(&self.project);
-                            self.request_media();
+                            loaded = true;
                         }
                         Err(e) => self.notify(format!("Could not load {}: {e}", path.display())),
                     }
                 }
                 LoaderMsg::Stretched(key) => {
                     self.pending_stretch.remove(&key);
-                    self.engine.sync(&self.project);
+                    stretched = true;
                 }
                 LoaderMsg::ItemsRendered { path, result, then } => {
                     self.items_rendering = self.items_rendering.saturating_sub(1);
@@ -296,6 +297,12 @@ impl Session {
                     }
                 }
             }
+        }
+        if loaded || stretched {
+            self.engine.sync(&self.project);
+        }
+        if loaded {
+            self.request_media();
         }
     }
 

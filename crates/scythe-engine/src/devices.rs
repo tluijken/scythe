@@ -192,6 +192,7 @@ pub fn default_label(server: Option<&str>) -> String {
 }
 
 pub fn host(request: &DeviceRequest) -> Result<cpal::Host, String> {
+    slow_driver();
     let Some(name) = request.host.as_deref() else { return Ok(cpal::default_host()) };
     let id = cpal::available_hosts()
         .into_iter()
@@ -207,12 +208,101 @@ pub fn hosts() -> Vec<String> {
     out
 }
 
-/// The host a request ends up on, by name.
+/// The host a request ends up on, by name. It starts no host: starting one connects to
+/// PulseAudio or opens JACK clients, too slow for the status line that asks every frame.
 pub fn host_name(request: &DeviceRequest) -> String {
     if request.is_dummy() {
         return DUMMY_HOST.to_owned();
     }
-    host(request).map(|h| h.id().name().to_owned()).unwrap_or_else(|_| request.host.clone().unwrap_or_default())
+    let Some(name) = request.host.as_deref() else { return default_host_id().name().to_owned() };
+    cpal::available_hosts()
+        .into_iter()
+        .find(|id| id.name().eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_owned(), |id| id.name().to_owned())
+}
+
+/// The host [`cpal::default_host`] picks, which it can only tell by starting it.
+fn default_host_id() -> cpal::HostId {
+    static DEFAULT: std::sync::OnceLock<cpal::HostId> = std::sync::OnceLock::new();
+    *DEFAULT.get_or_init(|| cpal::default_host().id())
+}
+
+/// Runs `job` on the thread that looks for and opens devices away from the window and the
+/// session: enumerating them or opening one can take seconds, or hang, in a driver. It is one
+/// thread for the whole process, as drivers stay bound to the thread that loaded them (COM on
+/// Windows), and jobs run in turn.
+pub fn background(job: impl FnOnce() + Send + 'static) {
+    DeviceThread::get().push(Box::new(job), false);
+}
+
+/// [`background`] ahead of every job still waiting: opening the devices someone chose waits
+/// only for the job running, not for the enumerations queued before it.
+pub fn background_first(job: impl FnOnce() + Send + 'static) {
+    DeviceThread::get().push(Box::new(job), true);
+}
+
+type DeviceJob = Box<dyn FnOnce() + Send>;
+
+/// The device thread's queues: jobs asked for first, then the others, each in order.
+struct DeviceThread {
+    queues: std::sync::Mutex<(std::collections::VecDeque<DeviceJob>, std::collections::VecDeque<DeviceJob>)>,
+    ready: std::sync::Condvar,
+}
+
+impl DeviceThread {
+    fn get() -> &'static Self {
+        static THREAD: std::sync::OnceLock<&'static DeviceThread> = std::sync::OnceLock::new();
+        THREAD.get_or_init(|| {
+            let thread: &'static DeviceThread =
+                Box::leak(Box::new(DeviceThread { queues: Default::default(), ready: std::sync::Condvar::new() }));
+            std::thread::Builder::new()
+                .name("scythe-devices".into())
+                .spawn(move || thread.serve())
+                .expect("spawn the device thread");
+            thread
+        })
+    }
+
+    fn push(&self, job: DeviceJob, first: bool) {
+        let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+        if first {
+            queues.0.push_back(job)
+        } else {
+            queues.1.push_back(job)
+        }
+        self.ready.notify_one();
+    }
+
+    fn serve(&self) {
+        loop {
+            let job = {
+                let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(job) = queues.0.pop_front().or_else(|| queues.1.pop_front()) {
+                        break job;
+                    }
+                    queues = self.ready.wait(queues).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            job();
+        }
+    }
+}
+
+/// Makes every host the devices are looked for on take `delay` longer, as a slow driver does:
+/// for timing what the window and the engine do meanwhile (`scripts/bench.sh`).
+#[doc(hidden)]
+pub fn simulate_slow_driver(delay: std::time::Duration) {
+    SLOW_DRIVER.store(delay.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+static SLOW_DRIVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn slow_driver() {
+    let ms = SLOW_DRIVER.load(std::sync::atomic::Ordering::Relaxed);
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }
 
 pub fn device_name(device: &cpal::Device) -> String {
@@ -324,23 +414,33 @@ fn resolve(wanted: &str) -> String {
 /// Every device of every available host, each PCM name ALSA knows included (`--list-devices
 /// --all`).
 pub fn list_all() -> Vec<DeviceEntry> {
+    cpal::available_hosts().into_iter().flat_map(|id| host_devices(id.name())).collect()
+}
+
+/// [`list`] from what [`host_devices`] found on each host (`all`).
+pub fn offer(all: Vec<DeviceEntry>) -> Vec<DeviceEntry> {
+    offered(all, &crate::asound::system_cards())
+}
+
+/// The devices of the host named `host` (`list_all`, one host at a time).
+pub fn host_devices(host: &str) -> Vec<DeviceEntry> {
     let mut out: Vec<DeviceEntry> = Vec::new();
-    for id in cpal::available_hosts() {
-        let Ok(host) = cpal::host_from_id(id) else { continue };
-        let mut add = |d: &cpal::Device, input: bool| {
-            let (dev_id, name) = (device_id(d), device_name(d));
-            match out.iter_mut().find(|e| e.host == id.name() && e.id == dev_id) {
-                Some(e) if input => e.input = true,
-                Some(e) => e.output = true,
-                None => out.push(DeviceEntry { host: id.name().to_owned(), id: dev_id, name, input, output: !input }),
-            }
-        };
-        for d in host.output_devices().into_iter().flatten() {
-            add(&d, false);
+    let Some(id) = cpal::available_hosts().into_iter().find(|id| id.name() == host) else { return out };
+    slow_driver();
+    let Ok(host) = cpal::host_from_id(id) else { return out };
+    let mut add = |d: &cpal::Device, input: bool| {
+        let (dev_id, name) = (device_id(d), device_name(d));
+        match out.iter_mut().find(|e| e.id == dev_id) {
+            Some(e) if input => e.input = true,
+            Some(e) => e.output = true,
+            None => out.push(DeviceEntry { host: id.name().to_owned(), id: dev_id, name, input, output: !input }),
         }
-        for d in host.input_devices().into_iter().flatten() {
-            add(&d, true);
-        }
+    };
+    for d in host.output_devices().into_iter().flatten() {
+        add(&d, false);
+    }
+    for d in host.input_devices().into_iter().flatten() {
+        add(&d, true);
     }
     out
 }

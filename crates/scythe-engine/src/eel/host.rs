@@ -92,7 +92,7 @@ pub fn compile_with_host(
     let mut node = r.resolve(&Scope::default(), &ast)?;
     mark_pointers(&mut node);
     finish(&mut node);
-    Ok(Code(node))
+    Ok(Code(std::sync::Arc::new(node)))
 }
 
 impl Machine {

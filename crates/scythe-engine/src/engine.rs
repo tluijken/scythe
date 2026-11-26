@@ -841,7 +841,14 @@ impl Output {
                     next += period;
                     let now = Instant::now();
                     match next.checked_duration_since(now) {
-                        Some(wait) => std::thread::sleep(wait),
+                        // Parked rather than asleep, so closing the clock does not wait out a block.
+                        Some(_) => {
+                            while let Some(wait) = next.checked_duration_since(Instant::now())
+                                && !stop_t.load(Ordering::Relaxed)
+                            {
+                                std::thread::park_timeout(wait);
+                            }
+                        }
                         // Late blocks follow at once, so the clock keeps time through a stall;
                         // a backlog the rendering cannot work off is given up.
                         None if now.duration_since(next) > Self::NULL_MAX_LAG => next = now,
@@ -859,6 +866,7 @@ impl Drop for Output {
         if let Output::Null { stop, thread } = self {
             stop.store(true, Ordering::Relaxed);
             if let Some(t) = thread.take() {
+                t.thread().unpark();
                 let _ = t.join();
             }
         }
@@ -868,44 +876,27 @@ impl Drop for Output {
 /// An open output device. The stream is reopened with more channels when the master has more
 /// than the device's default configuration.
 struct DeviceOutput {
-    stream: Option<cpal::Stream>,
+    /// Plays while held.
+    _stream: cpal::Stream,
     device: cpal::Device,
     config: StreamConfig,
     format: SampleFormat,
     default_channels: u16,
-    /// Channel counts the device offers at this rate and format, queried on first need.
-    supported: Option<Vec<u16>>,
-    proc: Arc<Mutex<Processor>>,
+    /// Channel counts the device offers at this rate and format, asked when it opened.
+    supported: Vec<u16>,
 }
 
 impl DeviceOutput {
-    fn match_master(&mut self, master_channels: usize, transport: &Arc<Transport>) {
+    /// The output channel count a master of `master_channels` wants, when it is not what plays:
+    /// the fewest the device offers that carry every master channel, never fewer than its
+    /// default. The offer was asked for when the device opened.
+    fn wanted_channels(&self, master_channels: usize) -> Option<u16> {
         let want = if master_channels <= self.default_channels as usize {
             self.default_channels
         } else {
-            let (device, format, rate) = (&self.device, self.format, self.config.sample_rate);
-            let supported = self.supported.get_or_insert_with(|| supported_channels(device, format, rate));
-            output_channels(supported, self.default_channels, master_channels)
+            output_channels(&self.supported, self.default_channels, master_channels)
         };
-        let previous = self.config.channels;
-        if want == previous {
-            return;
-        }
-        // Many devices allow only one open stream, so the old one goes first.
-        self.stream = None;
-        for channels in [want, previous] {
-            self.config.channels = channels;
-            if let Ok(mut proc) = self.proc.lock() {
-                proc.set_outputs(channels as usize);
-            }
-            match open_stream(&self.device, &self.config, self.format, self.proc.clone(), transport.clone()) {
-                Ok(stream) => {
-                    self.stream = Some(stream);
-                    return;
-                }
-                Err(e) => eprintln!("audio output with {channels} channels: {e}"),
-            }
-        }
+        (want != self.config.channels).then_some(want)
     }
 }
 
@@ -972,6 +963,10 @@ pub enum DeviceEvent {
     Lost(String),
     /// The device (named) is playing again.
     Restored(String),
+    /// The device opened again as [`Engine::reopen_in_background`] asked (named).
+    Reopened(String),
+    /// The device [`Engine::reopen_in_background`] asked for did not open, and why.
+    ReopenFailed(String),
 }
 
 /// How long a track whose effects were tweaked keeps rendering live.
@@ -1016,6 +1011,8 @@ pub struct Engine {
     devices: DeviceRequest,
     /// When to look for the device again, while it is missing.
     retry_at: Option<Instant>,
+    /// The device being opened again on the device thread (see [`Engine::maintain`]).
+    reopening: Option<Reopening>,
     reconnects: u64,
     /// Device output channels the graph last asked for.
     device_channels: usize,
@@ -1103,6 +1100,7 @@ impl Engine {
         self.go_silent();
         self.close_capture();
         self.retry_at = None;
+        self.reopening = None;
     }
 
     /// Closes the device, saying why, as REAPER's "[audio device closed]"; [`Engine::reopen_device`]
@@ -1130,60 +1128,40 @@ impl Engine {
         self.attach(&device, config, format, name.clone()).map_err(|e| format!("{name}: {e}"))
     }
 
+    /// [`Engine::reopen_device`] on the device thread, once: [`Engine::maintain`] says when the
+    /// devices are open ([`DeviceEvent::Reopened`]) or why not. The Dummy system opens at once.
+    pub fn reopen_in_background(&mut self) {
+        if self.devices.is_dummy() {
+            self.info.fallback_reason = None;
+            return;
+        }
+        self.retry_at = None;
+        self.start_reopen(Reopen::Asked, None);
+    }
+
     /// Replaces the silent clock with `device`.
     fn attach(
         &mut self,
         device: &cpal::Device,
-        mut config: StreamConfig,
+        config: StreamConfig,
         format: SampleFormat,
         name: String,
     ) -> Result<(), String> {
-        config.sample_rate = self.info.sample_rate;
-        self.output = Output::Device(Box::new(DeviceOutput {
-            stream: None,
-            device: device.clone(),
+        let (proc, transport) = (self.proc.clone(), self.transport.clone());
+        let opened = Opened::prepare(
+            device.clone(),
             config,
             format,
-            default_channels: config.channels,
-            supported: None,
-            proc: self.proc.clone(),
-        }));
-        if let Ok(mut proc) = self.proc.lock() {
-            proc.set_outputs(config.channels as usize);
-        }
-        match open_stream(device, &config, format, self.proc.clone(), self.transport.clone()) {
-            Ok(stream) => {
-                if let Output::Device(out) = &mut self.output {
-                    out.stream = Some(stream);
-                    out.match_master(self.device_channels, &self.transport);
-                }
-                if self.devices.jack_no_connect {
-                    crate::devices::jack_disconnect(&format!("cpal_client_{}_out", std::process::id()));
-                }
-                let block_size = match config.buffer_size {
-                    cpal::BufferSize::Fixed(n) => Some(n),
-                    cpal::BufferSize::Default => None,
-                };
-                let host = crate::devices::host_name(&self.devices);
-                let input = crate::devices::input_device_beside(&self.devices, Some(device)).ok().and_then(|d| {
-                    let (config, _) = crate::devices::input_config(&d, &self.devices, self.info.sample_rate).ok()?;
-                    Some((crate::devices::device_name(&d), crate::devices::device_id(&d), config.channels as usize))
-                });
-                let inputs = input.as_ref().map_or(0, |i| i.2);
-                self.info = DeviceInfo {
-                    device_id: crate::devices::device_id(device),
-                    name,
-                    sample_rate: self.info.sample_rate,
-                    block_size,
-                    fallback_reason: None,
-                    outputs: crate::devices::channel_names(&host, false, self.output_channels()),
-                    inputs: crate::devices::channel_names(&host, true, inputs),
-                    input: input.map(|(name, id, _)| (name, id)),
-                    host,
-                };
-                self.callbacks_seen = (self.transport.callbacks.load(Ordering::Relaxed), Instant::now());
-                self.set_device_playing(true);
-                self.transport.lost.store(false, Ordering::Relaxed);
+            name,
+            &self.devices,
+            self.info.sample_rate,
+            self.device_channels,
+            proc,
+            transport,
+        );
+        match opened {
+            Ok(opened) => {
+                self.install(opened);
                 Ok(())
             }
             Err(e) => {
@@ -1191,6 +1169,29 @@ impl Engine {
                 Err(e)
             }
         }
+    }
+
+    /// Replaces the silent clock with the device `opened`, whose stream plays already: only
+    /// handing it the engine is left, which takes no time in a driver.
+    fn install(&mut self, opened: Opened) {
+        self.reopening = None;
+        let Opened { device, config, format, default_channels, supported, stream, taken, info } = opened;
+        self.output = Output::Device(Box::new(DeviceOutput {
+            _stream: stream,
+            device,
+            config,
+            format,
+            default_channels,
+            supported,
+        }));
+        if let Ok(mut proc) = self.proc.lock() {
+            proc.set_outputs(config.channels as usize);
+        }
+        taken.store(true, Ordering::Release);
+        self.info = info;
+        self.callbacks_seen = (self.transport.callbacks.load(Ordering::Relaxed), Instant::now());
+        self.set_device_playing(true);
+        self.transport.lost.store(false, Ordering::Relaxed);
     }
 
     /// Output channels the device plays now.
@@ -1230,18 +1231,85 @@ impl Engine {
             self.retry_at = Some(now + RETRY_INTERVAL);
             return Some(DeviceEvent::Lost(reason));
         }
+        if let Some(Reopening { answer, why, .. }) = &self.reopening {
+            let why = *why;
+            let opened = match answer.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the device thread stopped".to_owned()),
+                Ok(opened) => opened,
+            };
+            self.reopening = None;
+            let opened = match (opened, why) {
+                (Ok(opened), _) => opened,
+                (Err(e), Reopen::Asked) => return Some(DeviceEvent::ReopenFailed(e)),
+                (Err(e), _) => {
+                    if why == Reopen::Channels {
+                        eprintln!("audio output with {} channels: {e}", self.device_channels);
+                    }
+                    self.retry_at = Some(now + RETRY_INTERVAL);
+                    return None;
+                }
+            };
+            let name = opened.info.name.clone();
+            self.install(opened);
+            return match why {
+                Reopen::Lost => {
+                    self.reconnects += 1;
+                    // The input went with the device; the next sync opens it again.
+                    self.close_capture();
+                    Some(DeviceEvent::Restored(name))
+                }
+                Reopen::Asked => Some(DeviceEvent::Reopened(name)),
+                Reopen::Channels => None,
+            };
+        }
         let due = self.retry_at.is_some_and(|at| now >= at);
         if !due {
             return None;
         }
-        self.retry_at = Some(now + RETRY_INTERVAL);
-        let (device, config, format, name) = open_device(&self.devices).ok()?;
-        self.attach(&device, config, format, name.clone()).ok()?;
         self.retry_at = None;
-        self.reconnects += 1;
-        // The input went with the device; the next sync opens it again.
-        self.close_capture();
-        Some(DeviceEvent::Restored(name))
+        self.start_reopen(Reopen::Lost, None);
+        None
+    }
+
+    /// Opens the output again with the channel count the master wants, on the device thread;
+    /// the silent clock keeps time meanwhile. The old stream closes first, as many devices allow
+    /// only one.
+    fn reopen_for_channels(&mut self) {
+        let Output::Device(out) = &self.output else { return };
+        let config = StreamConfig { channels: out.default_channels, ..out.config };
+        let open = (out.device.clone(), config, out.format, self.info.name.clone());
+        self.go_silent();
+        self.start_reopen(Reopen::Channels, Some(open));
+    }
+
+    /// Opens the devices again on the device thread, so a driver that takes seconds, or hangs,
+    /// holds up neither the session nor the window waiting for it; [`Engine::maintain`] takes
+    /// them over. With `open` the output device is open already and only its stream is made
+    /// again (another channel count).
+    fn start_reopen(&mut self, why: Reopen, open: Option<(cpal::Device, StreamConfig, SampleFormat, String)>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wanted = Arc::new(());
+        let still_wanted = Arc::downgrade(&wanted);
+        self.reopening = Some(Reopening { answer: rx, _wanted: wanted, why });
+        let (request, rate, master) = (self.devices.clone(), self.info.sample_rate, self.device_channels);
+        let (proc, transport) = (self.proc.clone(), self.transport.clone());
+        crate::devices::background(move || {
+            if still_wanted.upgrade().is_none() {
+                return;
+            }
+            let opened = open.map_or_else(|| open_device(&request), Ok).and_then(|(device, config, format, name)| {
+                Opened::prepare(device, config, format, name, &request, rate, master, proc, transport)
+            });
+            let _ = tx.send(opened);
+        });
+    }
+
+    /// Makes the device seem to have gone away, as unplugging it does: for timing the
+    /// reconnection (`scripts/bench.sh`).
+    #[doc(hidden)]
+    pub fn simulate_device_loss(&self) {
+        self.transport.lost.store(true, Ordering::Relaxed);
     }
 
     /// The device and how the audio is doing.
@@ -1444,6 +1512,7 @@ impl Engine {
             output,
             devices: DeviceRequest::default(),
             retry_at: None,
+            reopening: None,
             reconnects: 0,
             device_channels: 2,
             callbacks_seen: (0, Instant::now()),
@@ -1500,6 +1569,19 @@ impl Engine {
         self.fx.set_catalog(catalog);
     }
 
+    /// Takes over the effects of `old`, which this engine replaces, when both run at one rate:
+    /// a device switch then keeps every effect running instead of creating each again. Hardware
+    /// inserts stay behind, as they play through the old engine's device.
+    pub fn adopt_effects(&mut self, old: &mut Engine) {
+        if old.sample_rate() != self.sample_rate() {
+            return;
+        }
+        let hardware = self.fx.hardware.take();
+        std::mem::swap(&mut self.fx, &mut old.fx);
+        self.fx.hardware = hardware;
+        self.fx.forget_device_effects();
+    }
+
     /// Writes hosted plugins' current state into the project before a save.
     pub fn store_plugin_states(&mut self, project: &mut Project) {
         self.fx.store_states(project);
@@ -1546,8 +1628,10 @@ impl Engine {
         let graph =
             RenderGraph::build_with_click(project, &self.pool, &mut self.meters, &mut self.fx, rate, self.click_output);
         self.device_channels = graph.device_channels;
-        if let Output::Device(out) = &mut self.output {
-            out.match_master(graph.device_channels, &self.transport);
+        if let Output::Device(out) = &self.output
+            && out.wanted_channels(graph.device_channels).is_some()
+        {
+            self.reopen_for_channels();
         }
         let playing = self.output_channels();
         if playing != self.info.outputs.len() && matches!(self.output, Output::Device(_)) {
@@ -1962,24 +2046,123 @@ fn output_channels(supported: &[u16], default: u16, master_channels: usize) -> u
     fitting.or_else(|| supported.iter().copied().max()).map_or(default, |c| c.max(default))
 }
 
-fn open_stream(
+/// The output stream, built but not started. Its callback plays silence and leaves the engine
+/// alone until `taken` is set.
+fn build_stream(
     device: &cpal::Device,
     config: &StreamConfig,
     format: SampleFormat,
     proc: Arc<Mutex<Processor>>,
     transport: Arc<Transport>,
+    taken: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, String> {
-    let stream = match format {
-        SampleFormat::F32 => build::<f32>(device, config, proc, transport),
-        SampleFormat::I16 => build::<i16>(device, config, proc, transport),
-        SampleFormat::I24 => build::<cpal::I24>(device, config, proc, transport),
-        SampleFormat::I32 => build::<i32>(device, config, proc, transport),
-        SampleFormat::U16 => build::<u16>(device, config, proc, transport),
-        SampleFormat::F64 => build::<f64>(device, config, proc, transport),
-        other => return Err(format!("unsupported sample format {other}")),
-    }?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok(stream)
+    match format {
+        SampleFormat::F32 => build::<f32>(device, config, proc, transport, taken),
+        SampleFormat::I16 => build::<i16>(device, config, proc, transport, taken),
+        SampleFormat::I24 => build::<cpal::I24>(device, config, proc, transport, taken),
+        SampleFormat::I32 => build::<i32>(device, config, proc, transport, taken),
+        SampleFormat::U16 => build::<u16>(device, config, proc, transport, taken),
+        SampleFormat::F64 => build::<f64>(device, config, proc, transport, taken),
+        other => Err(format!("unsupported sample format {other}")),
+    }
+}
+
+/// A device being opened again on the device thread, until it answers or the engine drops it.
+struct Reopening {
+    answer: std::sync::mpsc::Receiver<Result<Opened, String>>,
+    /// Held while the attempt is wanted; one dropped before its turn opens nothing.
+    _wanted: Arc<()>,
+    why: Reopen,
+}
+
+/// Why the devices are opened again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reopen {
+    /// They went away (or were missing) and are looked for every few seconds.
+    Lost,
+    /// [`Engine::reopen_in_background`] asked, once.
+    Asked,
+    /// The master wants another number of output channels.
+    Channels,
+}
+
+/// An output device opened and its stream playing silence until the engine takes it over,
+/// with what the engine shows about it: everything that can take long in a driver (opening,
+/// starting, naming the channels), done before the engine takes it, on whatever thread.
+struct Opened {
+    device: cpal::Device,
+    config: StreamConfig,
+    format: SampleFormat,
+    default_channels: u16,
+    supported: Vec<u16>,
+    stream: cpal::Stream,
+    taken: Arc<AtomicBool>,
+    info: DeviceInfo,
+}
+
+impl Opened {
+    /// Opens the stream for `device` at `rate` into `proc` with as many channels as a master of
+    /// `master_channels` needs (see [`DeviceOutput::wanted_channels`]), starts it, and looks up
+    /// the input beside it and the channels' names.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(
+        device: cpal::Device,
+        mut config: StreamConfig,
+        format: SampleFormat,
+        name: String,
+        request: &DeviceRequest,
+        rate: u32,
+        master_channels: usize,
+        proc: Arc<Mutex<Processor>>,
+        transport: Arc<Transport>,
+    ) -> Result<Self, String> {
+        config.sample_rate = rate;
+        let default_channels = config.channels;
+        // Asked here, off the session, so a later change of the master's channels can be
+        // answered without asking the driver (see `DeviceOutput::wanted_channels`).
+        let supported = supported_channels(&device, format, rate);
+        if master_channels > default_channels as usize {
+            config.channels = output_channels(&supported, default_channels, master_channels);
+        }
+        let taken = Arc::new(AtomicBool::new(false));
+        let build = |config: &StreamConfig| {
+            build_stream(&device, config, format, proc.clone(), transport.clone(), taken.clone())
+        };
+        let stream = match build(&config) {
+            Ok(stream) => stream,
+            Err(e) if config.channels != default_channels => {
+                eprintln!("audio output with {} channels: {e}", config.channels);
+                config.channels = default_channels;
+                build(&config)?
+            }
+            Err(e) => return Err(e),
+        };
+        stream.play().map_err(|e| e.to_string())?;
+        if request.jack_no_connect {
+            crate::devices::jack_disconnect(&format!("cpal_client_{}_out", std::process::id()));
+        }
+        let host = crate::devices::host_name(request);
+        let input = crate::devices::input_device_beside(request, Some(&device)).ok().and_then(|d| {
+            let (config, _) = crate::devices::input_config(&d, request, rate).ok()?;
+            Some((crate::devices::device_name(&d), crate::devices::device_id(&d), config.channels as usize))
+        });
+        let inputs = input.as_ref().map_or(0, |i| i.2);
+        let info = DeviceInfo {
+            device_id: crate::devices::device_id(&device),
+            name,
+            sample_rate: rate,
+            block_size: match config.buffer_size {
+                cpal::BufferSize::Fixed(n) => Some(n),
+                cpal::BufferSize::Default => None,
+            },
+            fallback_reason: None,
+            outputs: crate::devices::channel_names(&host, false, config.channels as usize),
+            inputs: crate::devices::channel_names(&host, true, inputs),
+            input: input.map(|(name, id, _)| (name, id)),
+            host,
+        };
+        Ok(Self { device, config, format, default_channels, supported, stream, taken, info })
+    }
 }
 
 fn build<T: SizedSample + FromSample<f32> + Send + 'static>(
@@ -1987,6 +2170,7 @@ fn build<T: SizedSample + FromSample<f32> + Send + 'static>(
     config: &StreamConfig,
     proc: Arc<Mutex<Processor>>,
     transport: Arc<Transport>,
+    taken: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, String> {
     let channels = config.channels as usize;
     let errors = transport.clone();
@@ -1995,6 +2179,12 @@ fn build<T: SizedSample + FromSample<f32> + Send + 'static>(
         .build_output_stream::<T, _, _>(
             *config,
             move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                // Started before the engine takes the device over, while its silent clock
+                // still drives the transport: until then this stream plays silence only.
+                if !taken.load(Ordering::Acquire) {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
+                }
                 if !asked_realtime {
                     crate::realtime::request();
                     asked_realtime = true;

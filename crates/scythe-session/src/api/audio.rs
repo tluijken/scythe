@@ -246,6 +246,12 @@ pub fn devices(every: bool) -> Vec<HostEntry> {
         .collect()
 }
 
+/// The answer to `audio.set_device` once the switch it began has ended with `outcome`.
+pub(crate) fn switched(session: &Session, outcome: Result<(), String>) -> Result<Value, ApiError> {
+    outcome.map_err(ApiError::failed)?;
+    Ok(json(state(session)))
+}
+
 pub fn state(session: &Session) -> DeviceState {
     let info = session.engine.info();
     let health = session.engine.health();
@@ -357,7 +363,7 @@ pub fn execute(session: &mut Session, command: AudioCommand) -> Result<Value, Ap
                 }
                 r.periods = Some(v);
             }
-            session.change_audio_device(r, save.unwrap_or(true)).map_err(ApiError::failed)?;
+            session.change_audio_device_for_api(r, save.unwrap_or(true)).map_err(ApiError::failed)?;
             Ok(json(state(session)))
         }
         AudioCommand::ChannelMap { kind, channels } => {
@@ -496,21 +502,49 @@ mod tests {
         assert!(s.engine.info().fallback_reason.is_some(), "closed while stopped, active or not");
     }
 
+    /// Waits for a switch under way on the device thread, as the session's polls take it in.
+    fn settle(s: &mut Session) {
+        let started = std::time::Instant::now();
+        while s.opening_devices().is_some() && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            s.finish_audio_device_change();
+        }
+        assert!(s.opening_devices().is_none(), "the device thread answered");
+    }
+
+    /// Opens `project`, and the device at the rate it asks for, which opens on the device thread.
+    fn load(s: &mut Session, project: scythe_core::Project) {
+        s.load(project);
+        settle(s);
+    }
+
+    #[test]
+    fn the_devices_chosen_at_start_open_off_the_window_then_follow_the_projects_rate() {
+        let mut s = session();
+        let dummy = DeviceRequest { host: Some("Dummy".into()), sample_rate: Some(48_000), ..Default::default() };
+        s.begin_start_devices(dummy);
+        assert!(s.opening_devices().is_some(), "the window does not wait for the devices");
+        s.load(scythe_core::Project { sample_rate: Some(44_100), force_sample_rate: true, ..Default::default() });
+        settle(&mut s);
+        assert_eq!(s.engine.info().host, scythe_engine::devices::DUMMY_HOST);
+        assert_eq!(s.engine.sample_rate(), 44_100, "a project opened meanwhile gets its rate once they are open");
+    }
+
     #[test]
     fn a_project_that_asks_for_its_rate_reopens_the_device_at_it() {
         let mut s = session();
         cmd(&mut s, serde_json::json!({"cmd": "audio.set_device", "system": "Dummy", "sample_rate": 48000})).unwrap();
         let plain = scythe_core::Project { sample_rate: Some(44_100), ..Default::default() };
-        s.load(plain);
+        load(&mut s, plain);
         assert_eq!(s.engine.sample_rate(), 48_000, "a project that does not ask leaves the device alone");
         let forced = scythe_core::Project { sample_rate: Some(44_100), force_sample_rate: true, ..Default::default() };
-        s.load(forced);
+        load(&mut s, forced);
         assert_eq!(s.engine.sample_rate(), 44_100);
-        s.load(scythe_core::Project::default());
+        load(&mut s, scythe_core::Project::default());
         assert_eq!(s.engine.sample_rate(), 44_100, "and the device stays there, as in REAPER");
         s.change_preferences(|p| p.audio.project_rate_override = Some(false));
         let forced = scythe_core::Project { sample_rate: Some(96_000), force_sample_rate: true, ..Default::default() };
-        s.load(forced);
+        load(&mut s, forced);
         assert_eq!(s.engine.sample_rate(), 44_100, "unless projects may not override it");
     }
 }

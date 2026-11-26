@@ -116,20 +116,39 @@ pub struct ViewState {
     pub control_api: Option<crate::remote::Serving>,
 }
 
-/// What a cached MIDI note layout depends on.
-type MidiKey = (u64, u64, u64, u64, bool, u64, TempoMap);
+/// What a cached MIDI note layout depends on: the item's placement, and the source chunk and
+/// tempo map it was laid out from, compared rather than hashed as every frame draws it.
+struct MidiLayout {
+    placement: (u64, u64, u64, u64, bool),
+    chunk: scythe_core::rpp::Chunk,
+    tempo: TempoMap,
+    notes: Arc<Vec<TimedNote>>,
+}
 
-/// A hash of the chunk's text, so any edit of a MIDI source redraws its notes.
-fn chunk_hash(c: &scythe_core::rpp::Chunk) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for n in &c.children {
-        match n {
-            scythe_core::rpp::Node::Line(l) => l.hash(&mut h),
-            scythe_core::rpp::Node::Chunk(x) => chunk_hash(x).hash(&mut h),
-        }
+/// The notes of the MIDI `item` placed on the timeline with `tempo`, from `cache` until the
+/// item or the tempo changes.
+fn midi_layout(cache: &mut HashMap<ItemId, MidiLayout>, tempo: &TempoMap, item: &Item) -> Option<Arc<Vec<TimedNote>>> {
+    let take = item.take()?;
+    let Source::Raw(chunk) = &take.source else { return None };
+    let placement = (
+        item.position.to_bits(),
+        item.length.to_bits(),
+        take.source_offset.to_bits(),
+        take.playrate.to_bits(),
+        item.looped,
+    );
+    if let Some(c) = cache.get(&item.id)
+        && c.placement == placement
+        && c.tempo == *tempo
+        && c.chunk == *chunk
+    {
+        return Some(c.notes.clone());
     }
-    h.finish()
+    let source = MidiSource::parse(chunk)?;
+    let notes = Arc::new(source.place(item, take, &tempo.timeline()));
+    let layout = MidiLayout { placement, chunk: chunk.clone(), tempo: tempo.clone(), notes: notes.clone() };
+    cache.insert(item.id, layout);
+    Some(notes)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,7 +194,7 @@ pub struct ScytheApp {
     script_services: Option<std::rc::Rc<crate::script_host::AppServices>>,
     /// The running script's graphics window.
     pub script_gfx: crate::ui::gfx_view::ScriptGfxView,
-    midi_cache: HashMap<ItemId, (MidiKey, Arc<Vec<TimedNote>>)>,
+    midi_cache: HashMap<ItemId, MidiLayout>,
     pub ctx: egui::Context,
     /// Plugin editors open in their own windows.
     editors: Vec<OpenEditor>,
@@ -233,8 +252,8 @@ pub struct GfxView {
 }
 
 impl ScytheApp {
-    /// A window on an empty project, playing on `request` (else the default device, and a
-    /// notice says why), or on a silent clock with `null_audio`.
+    /// A window on an empty project, playing on `request` once it opened on the device thread (else
+    /// the default device, and a notice says why), or on a silent clock with `null_audio`.
     pub fn with_devices(ctx: egui::Context, request: &scythe_engine::DeviceRequest, null_audio: bool) -> Self {
         let pool = Arc::new(
             MediaPool::with_resample(scythe_core::render_settings::ResampleMode::PLAYBACK)
@@ -243,7 +262,7 @@ impl ScytheApp {
         let mut session = Session::new(Engine::start_offline(pool, request.sample_rate.unwrap_or(48_000)));
         session.no_input = request.no_input;
         if !null_audio {
-            session.start_devices(request.clone());
+            session.begin_start_devices(request.clone());
         }
         session.load(Project::default());
         Self::with_session(ctx, session)
@@ -389,28 +408,44 @@ impl ScytheApp {
         self.follow_session();
     }
 
-    /// Notes of a MIDI item placed on the timeline, cached until the item or tempo changes.
-    pub fn midi_notes(&mut self, item: &Item) -> Option<Arc<Vec<TimedNote>>> {
-        let take = item.take()?;
-        let scythe_core::Source::Raw(chunk) = &take.source else { return None };
-        let key: MidiKey = (
-            item.position.to_bits(),
-            item.length.to_bits(),
-            take.source_offset.to_bits(),
-            take.playrate.to_bits(),
-            item.looped,
-            chunk_hash(chunk),
-            self.project.tempo.clone(),
-        );
-        if let Some((k, notes)) = self.midi_cache.get(&item.id)
-            && *k == key
-        {
-            return Some(notes.clone());
+    /// A copy of a track without its items, for panels that show its settings every frame:
+    /// copying a track with many MIDI items takes milliseconds.
+    pub fn track_settings(&mut self, id: TrackId) -> Option<scythe_core::Track> {
+        let track = self.project.track_mut(id)?;
+        let items = std::mem::take(&mut track.items);
+        let copy = track.clone();
+        track.items = items;
+        Some(copy)
+    }
+
+    /// Notes of the MIDI item with `id` placed on the timeline, cached until the item or tempo
+    /// changes.
+    pub fn item_midi_notes(&mut self, id: ItemId) -> Option<Arc<Vec<TimedNote>>> {
+        let project = &self.session.project;
+        let (_, item) = project.find_item(id)?;
+        midi_layout(&mut self.midi_cache, &project.tempo, item)
+    }
+
+    /// A copy of an item to draw it from, without the data of its takes' inline sources (MIDI
+    /// events), which nothing drawn over an item reads; copying those every frame took most
+    /// of a MIDI project's frame. [`ScytheApp::item_midi_notes`] reads the item itself.
+    pub fn item_view(&mut self, id: ItemId) -> Option<Item> {
+        let item = self.project.tracks.iter_mut().find_map(|t| t.item_mut(id))?;
+        let held: Vec<_> = item
+            .takes
+            .iter_mut()
+            .map(|t| match &mut t.source {
+                Source::Raw(chunk) => std::mem::take(&mut chunk.children),
+                _ => Vec::new(),
+            })
+            .collect();
+        let copy = item.clone();
+        for (take, children) in item.takes.iter_mut().zip(held) {
+            if let Source::Raw(chunk) = &mut take.source {
+                chunk.children = children;
+            }
         }
-        let source = MidiSource::parse(chunk)?;
-        let notes = Arc::new(source.place(item, take, &self.project.tempo.timeline()));
-        self.midi_cache.insert(item.id, (key, notes.clone()));
-        Some(notes)
+        Some(copy)
     }
 
     /// Saves the selected MIDI item's source as a standard MIDI file.

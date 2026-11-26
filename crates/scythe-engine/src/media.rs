@@ -461,13 +461,20 @@ impl Peaks {
         let n = frames.div_ceil(frames_per_peak);
         let (mut min, mut max) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let scale = 1.0 / data.channels.len().max(1) as f32;
+        let mut sum = vec![0f32; frames_per_peak.min(frames)];
         for block in 0..n {
-            let range = block * frames_per_peak..((block + 1) * frames_per_peak).min(frames);
+            let (from, to) = (block * frames_per_peak, ((block + 1) * frames_per_peak).min(frames));
+            let sum = &mut sum[..to - from];
+            if let Some((first, rest)) = data.channels.split_first() {
+                sum.copy_from_slice(&first[from..to]);
+                for c in rest {
+                    sum.iter_mut().zip(&c[from..to]).for_each(|(s, x)| *s += x);
+                }
+            }
             let (mut lo, mut hi) = (0f32, 0f32);
-            for i in range {
-                let s: f32 = data.channels.iter().map(|c| c[i]).sum::<f32>() * scale;
-                lo = lo.min(s);
-                hi = hi.max(s);
+            for &s in sum.iter() {
+                lo = lo.min(s * scale);
+                hi = hi.max(s * scale);
             }
             min.push(lo);
             max.push(hi);

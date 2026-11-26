@@ -182,8 +182,8 @@ fn midi_editor_draws_a_note() {
     t.double_click_at(r.center());
     assert!(t.app().view.midi_editor.is_some(), "double-click opens the MIDI editor");
     let notes = |t: &mut TestApp| {
-        let item = t.item("keys").clone();
-        t.app().midi_notes(&item).map_or(0, |n| n.len())
+        let item = t.item("keys").id;
+        t.app().item_midi_notes(item).map_or(0, |n| n.len())
     };
     let before = notes(&mut t);
     let roll = t.rect("Piano roll");
@@ -199,8 +199,8 @@ fn ctrl_drag_copies_a_note_and_alt_drag_sets_its_velocity() {
     let r = t.rect("Item keys");
     t.double_click_at(r.center());
     let notes = |t: &mut TestApp| {
-        let item = t.item("keys").clone();
-        t.app().midi_notes(&item).unwrap_or_default()
+        let item = t.item("keys").id;
+        t.app().item_midi_notes(item).unwrap_or_default()
     };
     let before = notes(&mut t).len();
     let at = t.rect("Piano roll").center() + vec2(40.0, 0.0);
@@ -436,7 +436,9 @@ fn the_audio_device_window_opens_from_the_status_pill_and_the_action() {
     (w.draft.sample_rate, w.draft.block_size) = (44_100, 256);
     t.frames(2);
     t.click_role(Role::Button, "Apply");
-    t.frames(3);
+    // The devices open on the device thread; the window draws on meanwhile.
+    t.until("the switch", 10.0, |t| t.app().opening_devices().is_none());
+    t.frames(2);
     let app = t.app();
     assert_eq!(app.view.audio_device.as_ref().and_then(|w| w.error.clone()), None);
     assert_eq!((app.engine.sample_rate(), app.engine.info().name.as_str()), (44_100, "Dummy Audio"));

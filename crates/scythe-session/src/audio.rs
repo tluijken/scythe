@@ -22,15 +22,109 @@ const BUSY_RETRY: Duration = Duration::from_millis(250);
 /// How often the device chosen at start is tried again once the quick retries are over.
 const START_RETRY: Duration = Duration::from_secs(5);
 
-/// Opens the devices a request names, for a session whose engine is the first argument.
-pub(crate) type Opener = fn(&Engine, &DeviceRequest) -> Result<Engine, String>;
+/// Opens the devices a request names, for a session with the media pool given; the flag says
+/// whether the session's previous device still played when it was asked (it should not).
+pub(crate) type Opener = fn(Arc<MediaPool>, &DeviceRequest, bool) -> Result<Engine, String>;
 
-pub(crate) fn open_engine(current: &Engine, request: &DeviceRequest) -> Result<Engine, String> {
-    Engine::open(current.pool().clone(), request)
+pub(crate) fn open_engine(
+    pool: Arc<MediaPool>,
+    request: &DeviceRequest,
+    _previous_playing: bool,
+) -> Result<Engine, String> {
+    Engine::open(pool, request)
+}
+
+/// Devices being opened on the device thread, so neither the window nor the session pump waits
+/// for a driver. Dropping it drops the attempt: one not begun by then opens nothing.
+pub(crate) struct Opening {
+    answer: std::sync::mpsc::Receiver<Result<Engine, String>>,
+    _wanted: Arc<()>,
+}
+
+impl std::fmt::Debug for Opening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opening")
+    }
+}
+
+impl Opening {
+    /// Starts opening `request`; `first` puts it ahead of the enumerations waiting (see
+    /// [`scythe_engine::devices::background_first`]), for devices someone chose.
+    fn start(session: &Session, request: &DeviceRequest, first: bool) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wanted = Arc::new(());
+        let still_wanted = Arc::downgrade(&wanted);
+        let (opener, pool, request) = (session.opener, session.engine.pool().clone(), request.clone());
+        let (playing, wake) = (!session.engine.health().silent, session.waker.clone());
+        let job = move || {
+            if still_wanted.upgrade().is_none() {
+                return;
+            }
+            if tx.send(opener(pool, &request, playing)).is_ok() {
+                wake();
+            }
+        };
+        if first {
+            scythe_engine::devices::background_first(job);
+        } else {
+            scythe_engine::devices::background(job);
+        }
+        Self { answer: rx, _wanted: wanted }
+    }
+
+    /// The engine on the opened devices, or why they did not open, once the thread is done.
+    fn answered(&self) -> Option<Result<Engine, String>> {
+        match self.answer.try_recv() {
+            Ok(opened) => Some(opened),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("the device thread stopped".into())),
+        }
+    }
+
+    fn wait(self) -> Result<Engine, String> {
+        self.answer.recv().unwrap_or_else(|_| Err("the device thread stopped".into()))
+    }
+}
+
+/// A switch of the audio device whose devices are being opened.
+#[derive(Debug)]
+pub(crate) struct Change {
+    opening: Opening,
+    request: DeviceRequest,
+    save: bool,
+    /// What to go back to if the device stays busy.
+    previous: DeviceRequest,
+    purpose: Purpose,
+}
+
+/// Who asked for a switch, which decides where its outcome goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// Apply or Retry in the window: [`Session::take_device_change`] says how it went.
+    Window,
+    /// `audio.set_device`, whose answer waits for it ([`Session::take_api_device_change`]).
+    Api,
+    /// A project asking for its own rate.
+    ProjectRate(u32),
+    /// Going back to the devices of a switch that failed, which nobody waits for.
+    Revert,
+    /// The devices chosen at start.
+    Start,
+}
+
+/// How the previous devices come back when a switch fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Previous {
+    /// At once, the caller waiting.
+    Now,
+    /// On the device thread.
+    Later,
+    /// Not: the switch was itself going back to them.
+    Not,
 }
 
 /// A device switch waiting for its busy device.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Switch {
     request: DeviceRequest,
     /// What to go back to when the wait ends without the device; none at start.
@@ -41,6 +135,8 @@ pub(crate) struct Switch {
     next: Instant,
     /// The failure went to the error window already.
     reported: bool,
+    /// The try under way.
+    attempt: Option<Opening>,
 }
 
 /// The devices `prefs` choose (no choice is the system default).
@@ -130,32 +226,144 @@ impl Session {
     /// When they cannot be opened the previous device plays on and the reason comes back.
     /// With `save` the choice goes into the preferences for the next start.
     pub fn change_audio_device(&mut self, request: DeviceRequest, save: bool) -> Result<(), String> {
+        self.start_change(request, save, Purpose::Window)?;
+        let Change { opening, request, save, previous, .. } = self.changing.take().expect("a switch just began");
+        let opened = opening.wait();
+        self.settle_change(opened, request, save, previous, Previous::Now)
+    }
+
+    /// [`Session::change_audio_device`] without waiting for the devices to open: they open on
+    /// the device thread while the window draws on, and [`Session::take_device_change`] says
+    /// how it went. A switch asked for meanwhile replaces this one.
+    pub fn begin_audio_device_change(&mut self, request: DeviceRequest, save: bool) -> Result<(), String> {
+        self.start_change(request, save, Purpose::Window)
+    }
+
+    /// `audio.set_device`: [`Session::change_audio_device`], or while the control pump holds
+    /// its answer (`defer_api_switch`) a switch that [`Session::take_api_device_change`] ends.
+    pub(crate) fn change_audio_device_for_api(&mut self, request: DeviceRequest, save: bool) -> Result<(), String> {
+        if self.defer_api_switch {
+            self.start_change(request, save, Purpose::Api)
+        } else {
+            self.change_audio_device(request, save)
+        }
+    }
+
+    /// Whether a switch for `audio.set_device` is opening its devices.
+    pub(crate) fn api_device_change_pending(&self) -> bool {
+        self.changing.as_ref().is_some_and(|c| c.purpose == Purpose::Api)
+    }
+
+    /// How the last switch for `audio.set_device` went, once.
+    pub(crate) fn take_api_device_change(&mut self) -> Option<Result<(), String>> {
+        self.api_change_outcome.take()
+    }
+
+    /// The devices a switch someone asked for (the window, a project, the control API, the
+    /// start) is opening.
+    pub fn opening_devices(&self) -> Option<&DeviceRequest> {
+        self.changing.as_ref().filter(|c| c.purpose != Purpose::Revert).map(|c| &c.request)
+    }
+
+    /// How the last switch begun with [`Session::begin_audio_device_change`] went, once.
+    pub fn take_device_change(&mut self) -> Option<Result<(), String>> {
+        self.change_outcome.take()
+    }
+
+    fn start_change(&mut self, request: DeviceRequest, save: bool, purpose: Purpose) -> Result<(), String> {
         if self.is_recording() {
             return Err("stop recording before changing the audio device".into());
         }
         let request = DeviceRequest { no_input: request.no_input || self.no_input, ..request };
         self.stop();
         self.engine.store_plugin_states(&mut self.project);
-        let rate = self.engine.sample_rate();
-        // Many devices allow one stream at a time, so the old one closes before the new opens.
+        // Many devices allow one stream at a time, so the old one closes before the new opens,
+        // and so does any opening of it still under way on the device thread.
         self.engine.release_device();
+        self.drop_change();
         let earlier = self.switching.take().and_then(|s| s.previous);
-        let engine = match (self.opener)(&self.engine, &request) {
-            Ok(engine) => engine,
+        let previous = earlier.unwrap_or_else(|| self.engine.devices().clone());
+        let opening = Opening::start(self, &request, true);
+        self.changing = Some(Change { opening, request, save, previous, purpose });
+        Ok(())
+    }
+
+    /// Gives up the switch under way, telling the control API when it waited for it.
+    fn drop_change(&mut self) {
+        if self.changing.take().is_some_and(|c| c.purpose == Purpose::Api) {
+            self.api_change_outcome = Some(Err("another switch of the audio device replaced this one".into()));
+        }
+    }
+
+    /// Opens the devices chosen at start on the device thread, so the window comes up at once;
+    /// the session runs on its silent clock until they play (see [`Session::start_devices`]).
+    pub fn begin_start_devices(&mut self, request: DeviceRequest) {
+        self.engine.set_devices(request.clone());
+        self.drop_change();
+        let opening = Opening::start(self, &request, true);
+        self.changing =
+            Some(Change { opening, request: request.clone(), save: false, previous: request, purpose: Purpose::Start });
+    }
+
+    /// Plays on the devices a switch opened once the device thread is done (the session polls).
+    pub(crate) fn finish_audio_device_change(&mut self) {
+        let Some(opened) = self.changing.as_ref().and_then(|c| c.opening.answered()) else { return };
+        let Change { request, save, previous, purpose, .. } = self.changing.take().expect("a switch under way");
+        if purpose == Purpose::Start {
+            self.settle_start(request, opened);
+            // A project opened before the devices did and asking for its own rate gets it now.
+            self.follow_project_rate();
+            return;
+        }
+        let again = if purpose == Purpose::Revert { Previous::Not } else { Previous::Later };
+        let outcome = self.settle_change(opened, request, save, previous, again);
+        match (purpose, outcome) {
+            (Purpose::Window, outcome) => self.change_outcome = Some(outcome),
+            (Purpose::Api, outcome) => self.api_change_outcome = Some(outcome),
+            (Purpose::ProjectRate(rate), Err(e)) => {
+                self.notify(format!("The project asks for {rate} Hz, which the device does not open at: {e}"));
+            }
+            (Purpose::Revert, Err(e)) => self.notify(format!("The previous audio device did not come back: {e}")),
+            _ => {}
+        }
+    }
+
+    /// Plays on the devices a switch to `request` `opened`, waits for them when they are busy,
+    /// or plays the previous ones again when they failed, as `again` says.
+    fn settle_change(
+        &mut self,
+        opened: Result<Engine, String>,
+        request: DeviceRequest,
+        save: bool,
+        previous: DeviceRequest,
+        again: Previous,
+    ) -> Result<(), String> {
+        match opened {
+            Ok(engine) => {
+                let rate = self.engine.sample_rate();
+                self.install_engine(engine, rate, &request, save);
+                Ok(())
+            }
             Err(e) if scythe_engine::devices::is_busy(&e) => {
-                let previous = earlier.unwrap_or_else(|| self.engine.devices().clone());
                 self.wait_for_device(request, Some(previous), save);
-                return Ok(());
+                Ok(())
             }
             Err(e) => {
-                if let Err(again) = self.engine.reopen_device() {
-                    self.notify(format!("The previous audio device did not come back: {again}"));
+                match again {
+                    Previous::Now => {
+                        if let Err(again) = self.engine.reopen_device() {
+                            self.notify(format!("The previous audio device did not come back: {again}"));
+                        }
+                    }
+                    Previous::Later => {
+                        self.reopen_note = "The previous audio device did not come back";
+                        self.engine.reopen_in_background();
+                    }
+                    Previous::Not => {}
                 }
-                return Err(e);
+                Err(e)
             }
-        };
-        self.install_engine(engine, rate, &request, save);
-        Ok(())
+        }
     }
 
     /// Waits for the busy device `request` names: it is tried again every quarter second for
@@ -166,8 +374,15 @@ impl Session {
         self.engine.close_device(&message);
         self.notify(message);
         let now = Instant::now();
-        self.switching =
-            Some(Switch { request, previous, save, until: now + BUSY_WAIT, next: now + BUSY_RETRY, reported: false });
+        self.switching = Some(Switch {
+            request,
+            previous,
+            save,
+            until: now + BUSY_WAIT,
+            next: now + BUSY_RETRY,
+            reported: false,
+            attempt: None,
+        });
     }
 
     /// Opens the devices chosen at start. As REAPER does, a device that is busy or missing is
@@ -175,9 +390,15 @@ impl Session {
     /// and the device is tried again (every quarter second for a few seconds, then every five)
     /// until it opens.
     pub fn start_devices(&mut self, request: DeviceRequest) {
-        let rate = self.engine.sample_rate();
         self.engine.set_devices(request.clone());
-        match (self.opener)(&self.engine, &request) {
+        let opened = (self.opener)(self.engine.pool().clone(), &request, !self.engine.health().silent);
+        self.settle_start(request, opened);
+    }
+
+    /// Plays on the devices chosen at start that `opened`, or waits for them.
+    fn settle_start(&mut self, request: DeviceRequest, opened: Result<Engine, String>) {
+        let rate = self.engine.sample_rate();
+        match opened {
             Ok(engine) => self.install_engine(engine, rate, &request, false),
             Err(e) if scythe_engine::devices::is_busy(&e) => self.wait_for_device(request, None, false),
             Err(e) => {
@@ -192,6 +413,7 @@ impl Session {
                     until: now,
                     next: now + START_RETRY,
                     reported: true,
+                    attempt: None,
                 });
             }
         }
@@ -216,12 +438,27 @@ impl Session {
         self.device_error.take()
     }
 
-    /// Tries the busy device again when it is time (see [`Session::wait_for_device`]).
+    /// Tries the busy device again when it is time (see [`Session::wait_for_device`]), on the
+    /// device thread: a later call takes in how the try went.
     pub(crate) fn retry_busy_device(&mut self) {
+        let Some(switch) = &self.switching else { return };
+        let opened = match &switch.attempt {
+            Some(attempt) => attempt.answered(),
+            None if Instant::now() >= switch.next => {
+                let attempt = Opening::start(self, &switch.request, false);
+                if let Some(s) = self.switching.as_mut() {
+                    s.attempt = Some(attempt);
+                }
+                return;
+            }
+            None => return,
+        };
+        let Some(opened) = opened else { return };
+        let Some(switch) = self.switching.take() else { return };
+        let switch = Switch { attempt: None, ..switch };
         let now = Instant::now();
-        let Some(switch) = self.switching.take_if(|s| now >= s.next) else { return };
         let rate = self.engine.sample_rate();
-        match (self.opener)(&self.engine, &switch.request) {
+        match opened {
             Ok(engine) => {
                 self.install_engine(engine, rate, &switch.request, switch.save);
                 let info = self.engine.info();
@@ -237,7 +474,7 @@ impl Session {
                 match switch.previous {
                     Some(previous) => {
                         self.device_error = Some(reason.clone());
-                        if let Err(again) = self.change_audio_device(previous, false) {
+                        if let Err(again) = self.start_change(previous, false, Purpose::Revert) {
                             self.notify(format!("The previous audio device did not come back: {again}"));
                         }
                         self.notify(reason);
@@ -266,6 +503,7 @@ impl Session {
         engine.set_buffering(buffering(&self.prefs.audio));
         engine.set_monitor_fx(self.engine.fx().monitor_fx.clone());
         engine.set_marker_actions(self.engine.marker_actions());
+        engine.adopt_effects(&mut self.engine);
         let old = std::mem::replace(&mut self.engine, engine);
         drop(old);
         self.audio_closed = false;
@@ -322,10 +560,11 @@ impl Session {
             self.audio_closed = true;
             self.apply_audio_options();
         } else if !close && self.audio_closed {
+            // Opens on the device thread (`watch_device` takes it in); closing again before it
+            // has drops the attempt, and nothing asks twice while `audio_closed` is clear.
             self.audio_closed = false;
-            if let Err(e) = self.engine.reopen_device() {
-                self.notify(format!("The audio device did not open again: {e}"));
-            }
+            self.reopen_note = "The audio device did not open again";
+            self.engine.reopen_in_background();
             self.apply_audio_options();
             self.sync();
         }
@@ -342,7 +581,7 @@ impl Session {
             return;
         }
         let request = DeviceRequest { sample_rate: Some(rate), ..self.engine.devices().clone() };
-        if let Err(e) = self.change_audio_device(request, false) {
+        if let Err(e) = self.start_change(request, false, Purpose::ProjectRate(rate)) {
             self.notify(format!("The project asks for {rate} Hz, which the device does not open at: {e}"));
         }
     }
@@ -480,14 +719,14 @@ mod tests {
 
     /// The Dummy system stands for a hardware device PipeWire holds: busy for the first
     /// `BUSY_FOR` opens.
-    fn held_by_pipewire(current: &Engine, request: &DeviceRequest) -> Result<Engine, String> {
-        if !current.health().silent {
+    fn held_by_pipewire(pool: Arc<MediaPool>, request: &DeviceRequest, playing: bool) -> Result<Engine, String> {
+        if playing {
             WHILE_PLAYING.fetch_add(1, Ordering::SeqCst);
         }
         if request.is_dummy() && CALLS.fetch_add(1, Ordering::SeqCst) < BUSY_FOR.load(Ordering::SeqCst) {
             return Err("hw:CARD=1,DEV=0: The requested device is temporarily busy.".into());
         }
-        open_engine(current, request)
+        open_engine(pool, request, playing)
     }
 
     fn alsa_null() -> DeviceRequest {
@@ -511,11 +750,25 @@ mod tests {
         Some(session)
     }
 
+    /// Tries the busy device again now and waits until the device thread has answered, and a
+    /// switch back to the previous device it began has opened.
     fn retry_now(session: &mut Session) {
         if let Some(s) = session.switching.as_mut() {
             s.next = Instant::now();
         }
         session.retry_busy_device();
+        settle(session);
+    }
+
+    fn settle(session: &mut Session) {
+        let started = Instant::now();
+        let busy = |s: &Session| s.changing.is_some() || s.switching.as_ref().is_some_and(|w| w.attempt.is_some());
+        while busy(session) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+            session.finish_audio_device_change();
+            session.retry_busy_device();
+        }
+        assert!(!busy(session), "the device thread answered");
     }
 
     #[test]
@@ -555,10 +808,107 @@ mod tests {
         assert!(error.contains("Apply again"));
     }
 
+    /// A driver that takes a while to open the Dummy system, and cannot open one named `broken`.
+    fn slow_driver(pool: Arc<MediaPool>, request: &DeviceRequest, playing: bool) -> Result<Engine, String> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        if request.output.as_deref() == Some("broken") {
+            return Err("no output device named broken".into());
+        }
+        open_engine(pool, request, playing)
+    }
+
+    fn dummy_at(rate: u32) -> DeviceRequest {
+        DeviceRequest { host: Some("Dummy".into()), sample_rate: Some(rate), no_input: true, ..Default::default() }
+    }
+
+    #[test]
+    fn a_switch_begun_from_the_window_does_not_wait_and_a_newer_one_replaces_it() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut session) = playing_session(0) else { return };
+        session.opener = slow_driver;
+        let started = Instant::now();
+        assert_eq!(session.begin_audio_device_change(dummy_at(44_100), false), Ok(()));
+        assert_eq!(session.begin_audio_device_change(dummy_at(32_000), false), Ok(()));
+        assert!(started.elapsed() < Duration::from_millis(150), "the window waited for the driver");
+        assert_eq!(session.opening_devices().and_then(|r| r.sample_rate), Some(32_000));
+        assert_eq!(session.take_device_change(), None);
+        settle(&mut session);
+        assert_eq!(session.take_device_change(), Some(Ok(())));
+        assert_eq!(session.engine.sample_rate(), 32_000, "the newer switch is what plays");
+        assert_eq!(session.opening_devices(), None);
+    }
+
+    #[test]
+    fn a_switch_that_fails_says_why_and_the_previous_device_plays_again() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut session) = playing_session(0) else { return };
+        session.opener = slow_driver;
+        let broken = DeviceRequest { output: Some("broken".into()), ..dummy_at(48_000) };
+        assert_eq!(session.begin_audio_device_change(broken, false), Ok(()));
+        settle(&mut session);
+        assert_eq!(session.take_device_change(), Some(Err("no output device named broken".into())));
+        let started = Instant::now();
+        while session.engine.health().silent && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+            session.engine.maintain();
+        }
+        assert_eq!(session.engine.info().host, "ALSA");
+        assert!(!session.engine.health().silent, "the previous device came back");
+    }
+
+    /// Polls the engine's device watch, as the session does, until `done`.
+    fn watch_until(session: &mut Session, done: impl Fn(&Session) -> bool) {
+        let started = Instant::now();
+        while !done(session) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(2));
+            session.watch_device();
+        }
+    }
+
+    #[test]
+    fn the_device_closed_while_idle_opens_again_off_the_session_and_once() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut session) = playing_session(0) else { return };
+        let close = |s: &mut Session, on: bool| s.change_preferences(|p| p.audio.close_stopped = Some(on));
+        close(&mut session, true);
+        session.idle_audio(true);
+        assert!(session.engine.health().silent, "closed while stopped");
+        close(&mut session, false);
+        session.idle_audio(true);
+        session.idle_audio(true);
+        close(&mut session, true);
+        session.idle_audio(true);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(300) {
+            session.watch_device();
+        }
+        assert!(session.engine.health().silent, "closing again dropped the opening under way");
+        close(&mut session, false);
+        session.idle_audio(true);
+        watch_until(&mut session, |s| !s.engine.health().silent);
+        assert!(!session.engine.health().silent, "open again once there is activity");
+        assert_eq!(session.engine.info().host, "ALSA");
+        let notices = session.take_notices();
+        assert!(!notices.iter().any(|n| n.contains("did not open")), "{notices:?}");
+    }
+
+    #[test]
+    fn more_master_channels_reopen_the_output_on_the_device_thread() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut session) = playing_session(0) else { return };
+        assert_eq!(session.engine.info().outputs.len(), 2);
+        session.project.master.channels = 4;
+        session.sync();
+        watch_until(&mut session, |s| s.engine.info().outputs.len() == 4 && !s.engine.health().silent);
+        assert_eq!(session.engine.info().outputs.len(), 4);
+        assert!(!session.engine.health().silent);
+    }
+
     static ASKED: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
     static MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-    fn saved_device_opener(current: &Engine, request: &DeviceRequest) -> Result<Engine, String> {
+    fn saved_device_opener(pool: Arc<MediaPool>, request: &DeviceRequest, playing: bool) -> Result<Engine, String> {
         ASKED.lock().unwrap().push(request.output.clone());
         if MISSING.load(Ordering::SeqCst) {
             return Err(format!("no output device named {}", request.output.clone().unwrap_or_default()));
@@ -566,7 +916,7 @@ mod tests {
         if CALLS.fetch_add(1, Ordering::SeqCst) < BUSY_FOR.load(Ordering::SeqCst) {
             return Err("hw:CARD=1,DEV=0: The requested device is temporarily busy.".into());
         }
-        open_engine(current, &DeviceRequest { host: Some("Dummy".into()), ..Default::default() })
+        open_engine(pool, &DeviceRequest { host: Some("Dummy".into()), ..Default::default() }, playing)
     }
 
     /// A session started the way the app starts it, with the preferences of a saved ALSA choice.

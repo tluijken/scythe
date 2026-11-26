@@ -335,9 +335,10 @@ fn top_bar(app: &mut ScytheApp, ui: &mut Ui, rect: Rect) {
         Some((figure, _)) => format!("{block} {figure}"),
         None => block,
     };
-    let status = match health.xruns {
-        0 => format!("{rate} · {block} · CPU {:.0}%", load * 100.0),
-        n => format!("{rate} · {block} · CPU {:.0}% · {n} xruns", load * 100.0),
+    let status = match (app.opening_devices(), health.xruns) {
+        (Some(r), _) => format!("Opening {}…", r.output.as_deref().or(r.host.as_deref()).unwrap_or("audio device")),
+        (None, 0) => format!("{rate} · {block} · CPU {:.0}%", load * 100.0),
+        (None, n) => format!("{rate} · {block} · CPU {:.0}% · {n} xruns", load * 100.0),
     };
     let ok = info.fallback_reason.is_none();
     let search_w = SEARCH_W;
@@ -677,5 +678,104 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(app.toast(), Some(scythe_chooser::NO_DIALOG));
+    }
+
+    /// Times whole window frames (session poll, `frame`, tessellation) on the project
+    /// `SCYTHE_BENCH_PROJECT` names, for `scripts/bench.sh`:
+    /// `cargo test --release -p scythe-app ui_frame_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn ui_frame_bench() {
+        let Some(path) = std::env::var_os("SCYTHE_BENCH_PROJECT") else { return };
+        let run = |app: &mut ScytheApp, ctx: &egui::Context, frames: usize| {
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0))),
+                ..Default::default()
+            };
+            let mut times = Vec::with_capacity(frames);
+            for _ in 0..frames {
+                let t = std::time::Instant::now();
+                app.poll();
+                app.idle_audio(true);
+                let out = ctx.run_ui(input(), |ui| frame(app, ui));
+                std::hint::black_box(ctx.tessellate(out.shapes, out.pixels_per_point));
+                times.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            times.sort_by(f64::total_cmp);
+            times[frames / 2]
+        };
+        let settle = |app: &mut ScytheApp| {
+            let t = std::time::Instant::now();
+            while app.media_loading() && t.elapsed() < std::time::Duration::from_secs(120) {
+                app.poll();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        let ctx = egui::Context::default();
+        let mut app = ScytheApp::with_devices(ctx.clone(), &Default::default(), true);
+        app.open_path(std::path::Path::new(&path));
+        settle(&mut app);
+        run(&mut app, &ctx, 30);
+        println!("METRIC ui.frame_idle {:.4} ms", run(&mut app, &ctx, 200));
+        app.toggle_play();
+        run(&mut app, &ctx, 10);
+        println!("METRIC ui.frame_playing {:.4} ms", run(&mut app, &ctx, 200));
+        app.toggle_play();
+
+        if let Some(midi) = std::env::var_os("SCYTHE_BENCH_MIDI_PROJECT") {
+            let ctx = egui::Context::default();
+            let mut app = ScytheApp::with_devices(ctx.clone(), &Default::default(), true);
+            app.open_path(std::path::Path::new(&midi));
+            settle(&mut app);
+            run(&mut app, &ctx, 30);
+            println!("METRIC ui.frame_midi {:.4} ms", run(&mut app, &ctx, 200));
+        }
+
+        let request = scythe_engine::DeviceRequest { no_input: true, ..Default::default() };
+        // The window coming up on a driver that takes half a second per host, and until the
+        // device plays.
+        let ctx = egui::Context::default();
+        scythe_engine::devices::simulate_slow_driver(std::time::Duration::from_millis(500));
+        let t = std::time::Instant::now();
+        let mut app = ScytheApp::with_devices(ctx.clone(), &request, false);
+        println!("METRIC ui.startup_slow_driver {:.4} ms", t.elapsed().as_secs_f64() * 1000.0);
+        while app.engine.health().silent && t.elapsed().as_secs() < 30 {
+            run(&mut app, &ctx, 1);
+        }
+        println!("METRIC ui.startup_slow_driver_to_playing {:.4} ms", t.elapsed().as_secs_f64() * 1000.0);
+        scythe_engine::devices::simulate_slow_driver(std::time::Duration::ZERO);
+        app.open_path(std::path::Path::new(&path));
+        settle(&mut app);
+        run(&mut app, &ctx, 10);
+        println!("METRIC ui.frame_idle_device {:.4} ms", run(&mut app, &ctx, 100));
+        app.view.audio_device = Some(audio_device::AudioDeviceWindow::open(&app));
+        run(&mut app, &ctx, 10);
+        println!("METRIC ui.frame_device_window {:.4} ms", run(&mut app, &ctx, 100));
+        let t = std::time::Instant::now();
+        app.view.audio_device = Some(audio_device::AudioDeviceWindow::open(&app));
+        println!("METRIC ui.device_window_open {:.4} ms", t.elapsed().as_secs_f64() * 1000.0);
+
+        // A driver that takes half a second for each host it is asked about, as ASIO and WASAPI
+        // drivers can: the window opening and the frames while it is asked.
+        scythe_engine::devices::simulate_slow_driver(std::time::Duration::from_millis(500));
+        let t = std::time::Instant::now();
+        app.view.audio_device = Some(audio_device::AudioDeviceWindow::open(&app));
+        println!("METRIC ui.device_window_open_slow_driver {:.4} ms", t.elapsed().as_secs_f64() * 1000.0);
+        println!("METRIC ui.frame_device_window_slow_driver {:.4} ms", run(&mut app, &ctx, 30));
+
+        // Apply on the device page, through the same slow driver: how long the click holds
+        // the window, the frames while the devices open, and until they play.
+        let mut state = app.view.audio_device.take().expect("the window is open");
+        let t = std::time::Instant::now();
+        audio_device::apply(&mut app, &mut state);
+        println!("METRIC ui.apply_slow_driver {:.4} ms", t.elapsed().as_secs_f64() * 1000.0);
+        app.view.audio_device = Some(state);
+        println!("METRIC ui.frame_applying_slow_driver {:.4} ms", run(&mut app, &ctx, 10));
+        while (app.engine.health().silent || app.waiting_for_device()) && t.elapsed().as_secs() < 30 {
+            run(&mut app, &ctx, 1);
+        }
+        println!("METRIC ui.apply_slow_driver_to_playing {:.4} ms", t.elapsed().as_secs_f64() * 1000.0);
+        scythe_engine::devices::simulate_slow_driver(std::time::Duration::ZERO);
     }
 }
