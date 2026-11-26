@@ -2671,6 +2671,17 @@ fn midi_notes(
     Some(NoteList::new(notes, sample_rate).with_controls(controls).with_long(long))
 }
 
+/// Where an item's source plays from: the channels feeding its left and right, and the section
+/// of the source it reads, in source frames.
+struct ItemSource<'a> {
+    left: Option<&'a [f32]>,
+    right: Option<&'a [f32]>,
+    mix: bool,
+    sec_start: f64,
+    sec_len: f64,
+    last: usize,
+}
+
 fn mix_item(
     item: &RenderItem,
     audio: &AudioData,
@@ -2710,10 +2721,40 @@ fn mix_item(
     if left.is_none() && right.is_none() {
         return;
     }
+    let src = ItemSource { left, right, mix, sec_start, sec_len, last: audio.frames() - 1 };
+    let (a, b) = steady_span(item, from, to);
+    mix_item_frames::<true>(item, &src, block_start, sample_rate, from..a, out_l, out_r);
+    if !mix_item_direct(item, &src, block_start, sample_rate, a..b, out_l, out_r) {
+        mix_item_frames::<false>(item, &src, block_start, sample_rate, a..b, out_l, out_r);
+    }
+    mix_item_frames::<true>(item, &src, block_start, sample_rate, b..to, out_l, out_r);
+}
+
+/// The frames of `from..to` outside both fades, where `fade_gain` is exactly 1.
+fn steady_span(item: &RenderItem, from: i64, to: i64) -> (i64, i64) {
+    let (fade_in, fade_out) = (item.fade_in.0, item.fade_out.0);
+    let a = item.start.saturating_add(fade_in.max(0)).clamp(from, to);
+    let b = if fade_out > 0 { item.start.saturating_add(item.length - fade_out + 1).clamp(a, to) } else { to };
+    (a, b)
+}
+
+/// `mix_item` over `frames`, frame by frame; without `FADE` the frames must lie in the item's
+/// steady span.
+#[inline(always)]
+fn mix_item_frames<const FADE: bool>(
+    item: &RenderItem,
+    src: &ItemSource,
+    block_start: i64,
+    sample_rate: f64,
+    frames: std::ops::Range<i64>,
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+) {
     let read = |ch: Option<&[f32]>, i: usize, next: usize, frac: f32| {
         ch.map_or(0.0, |c| if frac == 0.0 { c[i] } else { c[i] + (c[next] - c[i]) * frac })
     };
-    for t in from..to {
+    let (sec_start, sec_len) = (src.sec_start, src.sec_len);
+    for t in frames {
         let rel = t - item.start;
         let mut pos = item.source_offset + rel as f64 * item.playrate;
         if item.looped {
@@ -2725,20 +2766,100 @@ fn mix_item(
         let pos = if item.reverse { sec_start + (sec_len - 1.0 - pos).max(0.0) } else { sec_start + pos };
         let i = pos as usize;
         let frac = (pos - i as f64) as f32;
-        let next = (i + 1).min(audio.frames() - 1);
-        let (mut sl, mut sr) = (read(left, i, next, frac), read(right, i, next, frac));
-        if mix {
+        let next = (i + 1).min(src.last);
+        let (mut sl, mut sr) = (read(src.left, i, next, frac), read(src.right, i, next, frac));
+        if src.mix {
             let m = 0.5 * (sl + sr);
             (sl, sr) = (m, m);
         }
-        let fade = fade_gain(rel, item.length, &item.fade_in, &item.fade_out);
         let (gl, gr) = match &item.automation {
             Some(auto) => auto.gains_at(rel as f64 / sample_rate),
             None => (item.gain_l, item.gain_r),
         };
         let o = (t - block_start) as usize;
-        out_l[o] += sl * gl * fade;
-        out_r[o] += sr * gr * fade;
+        if FADE {
+            let fade = fade_gain(rel, item.length, &item.fade_in, &item.fade_out);
+            out_l[o] += sl * gl * fade;
+            out_r[o] += sr * gr * fade;
+        } else {
+            out_l[o] += sl * gl;
+            out_r[o] += sr * gr;
+        }
+    }
+}
+
+/// `mix_item` over steady `frames` as gain multiply-adds over slices, for an item that reads
+/// its source forward at rate 1 with fixed gains. While the read position stays within one
+/// power of two (and below 2^51), rounding `source_offset + rel` drops the same fraction from
+/// every frame, so consecutive frames read consecutive source frames at one interpolation
+/// fraction, and the slices compute exactly what `mix_item_frames` does. Frames where that
+/// cannot be shown go through `mix_item_frames`. False when the item does not qualify.
+fn mix_item_direct(
+    item: &RenderItem,
+    src: &ItemSource,
+    block_start: i64,
+    sample_rate: f64,
+    frames: std::ops::Range<i64>,
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+) -> bool {
+    const LIMIT: f64 = (1u64 << 51) as f64;
+    let (Some(left), Some(right)) = (src.left, src.right) else { return false };
+    if item.playrate != 1.0 || item.reverse || item.automation.is_some() {
+        return false;
+    }
+    let (sec_start, sec_len) = (src.sec_start, src.sec_len);
+    // The next power of two above a positive `x`.
+    let binade_end = |x: f64| f64::from_bits(((x.to_bits() >> 52) + 1) << 52);
+    let mut t = frames.start;
+    while t < frames.end {
+        let rel = t - item.start;
+        let pos = item.source_offset + rel as f64;
+        let pos2 = sec_start + pos;
+        let i = pos2 as usize;
+        let mut m = 0;
+        if pos >= 0.0 && pos < sec_len && pos2 < LIMIT && i < src.last {
+            let mut end = binade_end(pos).min(sec_len) - pos;
+            if sec_start != 0.0 {
+                end = end.min(binade_end(pos2) - pos2);
+            }
+            m = ((end.ceil() as i64).min(frames.end - t) as usize).min(src.last - i);
+            let k = (m.max(1) - 1) as f64;
+            let pos_last = item.source_offset + (rel + k as i64) as f64;
+            if !(pos_last == pos + k && pos_last < sec_len && sec_start + pos_last == pos2 + k) {
+                m = 0;
+            }
+        }
+        if m < 2 {
+            mix_item_frames::<false>(item, src, block_start, sample_rate, t..t + 1, out_l, out_r);
+            t += 1;
+            continue;
+        }
+        let o = (t - block_start) as usize;
+        let frac = (pos2 - i as f64) as f32;
+        let (out_l, out_r) = (&mut out_l[o..o + m], &mut out_r[o..o + m]);
+        mix_direct_run(out_l, &left[i..=i + m], &right[i..=i + m], frac, src.mix, item.gain_l, true);
+        mix_direct_run(out_r, &left[i..=i + m], &right[i..=i + m], frac, src.mix, item.gain_r, false);
+        t += m as i64;
+    }
+    true
+}
+
+/// Adds `out.len()` interpolated frames of one side (`first`: the left) to `out`, where `left`
+/// and `right` hold one source frame more.
+#[inline(always)]
+fn mix_direct_run(out: &mut [f32], left: &[f32], right: &[f32], frac: f32, mix: bool, gain: f32, first: bool) {
+    fn pairs(c: &[f32]) -> impl Iterator<Item = (f32, f32)> + '_ {
+        c.iter().zip(&c[1..]).map(|(&a, &b)| (a, b))
+    }
+    let side = if first { left } else { right };
+    match (mix, frac == 0.0) {
+        (false, true) => out.iter_mut().zip(side).for_each(|(o, &s)| *o += s * gain),
+        (false, false) => out.iter_mut().zip(pairs(side)).for_each(|(o, (a, b))| *o += (a + (b - a) * frac) * gain),
+        (true, true) => out.iter_mut().zip(left.iter().zip(right)).for_each(|(o, (&l, &r))| *o += 0.5 * (l + r) * gain),
+        (true, false) => out.iter_mut().zip(pairs(left).zip(pairs(right))).for_each(|(o, ((la, lb), (ra, rb)))| {
+            *o += 0.5 * ((la + (lb - la) * frac) + (ra + (rb - ra) * frac)) * gain
+        }),
     }
 }
 
@@ -2762,7 +2883,24 @@ fn mix_item_channel(
     if from >= to || sec_len <= 0.0 {
         return;
     }
-    for t in from..to {
+    let src = ItemSource { left: Some(src), right: None, mix: false, sec_start, sec_len, last: audio.frames() - 1 };
+    let (a, b) = steady_span(item, from, to);
+    mix_channel_frames::<true>(item, &src, block_start, sample_rate, from..a, out);
+    mix_channel_frames::<false>(item, &src, block_start, sample_rate, a..b, out);
+    mix_channel_frames::<true>(item, &src, block_start, sample_rate, b..to, out);
+}
+
+#[inline(always)]
+fn mix_channel_frames<const FADE: bool>(
+    item: &RenderItem,
+    src: &ItemSource,
+    block_start: i64,
+    sample_rate: f64,
+    frames: std::ops::Range<i64>,
+    out: &mut [f32],
+) {
+    let (Some(samples), sec_start, sec_len) = (src.left, src.sec_start, src.sec_len) else { return };
+    for t in frames {
         let rel = t - item.start;
         let mut pos = item.source_offset + rel as f64 * item.playrate;
         if item.looped {
@@ -2774,13 +2912,18 @@ fn mix_item_channel(
         let pos = if item.reverse { sec_start + (sec_len - 1.0 - pos).max(0.0) } else { sec_start + pos };
         let i = pos as usize;
         let frac = (pos - i as f64) as f32;
-        let next = (i + 1).min(audio.frames() - 1);
-        let s = src[i] + (src[next] - src[i]) * frac;
+        let next = (i + 1).min(src.last);
+        let s = samples[i] + (samples[next] - samples[i]) * frac;
         let g = match &item.automation {
             Some(auto) => auto.gains_at(rel as f64 / sample_rate).0,
             None => item.gain_l.max(item.gain_r),
         };
-        out[(t - block_start) as usize] += s * g * fade_gain(rel, item.length, &item.fade_in, &item.fade_out);
+        let o = (t - block_start) as usize;
+        if FADE {
+            out[o] += s * g * fade_gain(rel, item.length, &item.fade_in, &item.fade_out);
+        } else {
+            out[o] += s * g;
+        }
     }
 }
 
@@ -3012,6 +3155,105 @@ mod tests {
         assert_eq!(fade_gain(95, 100, &lin, &lin), 0.5);
         let fast = (10, Fade { shape: 1, ..Fade::new(0.1) });
         assert!(fade_gain(5, 100, &fast, &fast) > 0.5);
+    }
+
+    /// The item mix frame by frame, every frame through `fade_gain`.
+    fn mix_item_reference(
+        item: &RenderItem,
+        audio: &AudioData,
+        block_start: i64,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+    ) {
+        let (from, to) =
+            (block_start.max(item.start), (block_start + out_l.len() as i64).min(item.start + item.length));
+        let src_frames = audio.frames() as f64;
+        let sec_start = item.section_start.clamp(0.0, src_frames);
+        let available = src_frames - sec_start;
+        let sec_len = if item.section_len > 0.0 { item.section_len.min(available) } else { available };
+        let channel = |c: usize| audio.channels.get(if audio.channels.len() == 1 { 0 } else { c }).map(Vec::as_slice);
+        let (left, right) = (channel(0), channel(1));
+        let read = |ch: Option<&[f32]>, i: usize, next: usize, frac: f32| {
+            ch.map_or(0.0, |c| if frac == 0.0 { c[i] } else { c[i] + (c[next] - c[i]) * frac })
+        };
+        for t in from..to {
+            let rel = t - item.start;
+            let mut pos = item.source_offset + rel as f64 * item.playrate;
+            if item.looped {
+                pos = pos.rem_euclid(sec_len);
+            }
+            if pos < 0.0 || pos >= sec_len {
+                continue;
+            }
+            let pos = if item.reverse { sec_start + (sec_len - 1.0 - pos).max(0.0) } else { sec_start + pos };
+            let i = pos as usize;
+            let frac = (pos - i as f64) as f32;
+            let next = (i + 1).min(audio.frames() - 1);
+            let (mut sl, mut sr) = (read(left, i, next, frac), read(right, i, next, frac));
+            if item.channel_mode == ChannelMode::Downmix {
+                let m = 0.5 * (sl + sr);
+                (sl, sr) = (m, m);
+            }
+            let fade = fade_gain(rel, item.length, &item.fade_in, &item.fade_out);
+            let o = (t - block_start) as usize;
+            out_l[o] += sl * item.gain_l * fade;
+            out_r[o] += sr * item.gain_r * fade;
+        }
+    }
+
+    #[test]
+    fn item_mix_matches_the_frame_by_frame_mix_bit_for_bit() {
+        let wave = |k: f32| (0..997).map(|i| if i % 13 == 0 { -0.0 } else { (i as f32 * k).sin() }).collect::<Vec<_>>();
+        let audio = AudioData { sample_rate: 100, channels: vec![wave(0.37), wave(0.11)] };
+        let fade = |len: i64| (len, Fade { shape: 2, ..Fade::new(0.1) });
+        let base = RenderItem {
+            start: 50,
+            length: 900,
+            source_offset: 0.0,
+            playrate: 1.0,
+            gain_l: 0.7,
+            gain_r: -0.3,
+            fade_in: fade(0),
+            fade_out: fade(0),
+            looped: false,
+            section_start: 0.0,
+            section_len: 0.0,
+            reverse: false,
+            channel_mode: ChannelMode::Normal,
+            audio: ItemAudio::Click(Arc::default()),
+            automation: None,
+            take_fx: None,
+        };
+        let items = [
+            RenderItem { fade_in: fade(37), fade_out: fade(120), ..base.clone() },
+            RenderItem { source_offset: -20.0, fade_out: fade(1), ..base.clone() },
+            RenderItem { source_offset: 300.0, looped: true, ..base.clone() },
+            RenderItem { source_offset: 12.25, looped: true, fade_in: fade(5), ..base.clone() },
+            RenderItem { source_offset: 4.0, section_start: 100.0, section_len: 250.5, looped: true, ..base.clone() },
+            RenderItem { source_offset: 4.0, section_start: 100.0, section_len: 250.5, ..base.clone() },
+            RenderItem { playrate: 0.75, fade_in: fade(500), fade_out: fade(500), ..base.clone() },
+            RenderItem { reverse: true, section_len: 400.0, looped: true, ..base.clone() },
+            RenderItem { channel_mode: ChannelMode::Downmix, source_offset: 7.0, ..base.clone() },
+            RenderItem { source_offset: 0.137 * 48000.0 - 6076.0, looped: true, ..base.clone() },
+            RenderItem { source_offset: 1.0 - 1e-13, fade_out: fade(9), ..base.clone() },
+            RenderItem { source_offset: 3.7, section_start: 2.5, section_len: 600.25, looped: true, ..base.clone() },
+            RenderItem { channel_mode: ChannelMode::Downmix, source_offset: 0.1, ..base.clone() },
+            RenderItem { source_offset: 96.0 + 2f64.powi(-46), ..base.clone() },
+        ];
+        for (k, item) in items.iter().enumerate() {
+            for block in [1, 7, 64, 333, 1200] {
+                let (mut l, mut r) = (vec![0.25f32; 1200], vec![-0.0f32; 1200]);
+                let (mut want_l, mut want_r) = (l.clone(), r.clone());
+                for at in (0..1200).step_by(block) {
+                    let m = block.min(1200 - at);
+                    mix_item(item, &audio, at as i64, 100.0, &mut l[at..at + m], &mut r[at..at + m]);
+                    mix_item_reference(item, &audio, at as i64, &mut want_l[at..at + m], &mut want_r[at..at + m]);
+                }
+                let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&l), bits(&want_l), "item {k}, blocks of {block}");
+                assert_eq!(bits(&r), bits(&want_r), "item {k}, blocks of {block}");
+            }
+        }
     }
 
     #[test]
