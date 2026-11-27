@@ -341,8 +341,8 @@ fn fx_tab(app: &mut ScytheApp, ui: &mut Ui, painter: &egui::Painter, inner: Rect
             None => short.to_string(),
         };
         let nam = scythe_engine::fx::nam_settings(fx);
-        let hosted = matches!(app.engine.fx().status(Some(track_id), fx, i), Some(FxStatus::Hosted(_)))
-            || app.has_gfx(Some(track_id), i);
+        let fx_status = app.engine.fx().status(Some(track_id), fx, i).cloned();
+        let hosted = matches!(fx_status, Some(FxStatus::Hosted(_))) || app.has_gfx(Some(track_id), i);
         let stock = crate::ui::fx_editor::kind(app, Some(track_id), fx, i).is_some();
         let text_w =
             if nam.is_some() || rig.is_some() || hosted || stock { r.width() - 162.0 } else { r.width() - 110.0 };
@@ -361,7 +361,7 @@ fn fx_tab(app: &mut ScytheApp, ui: &mut Ui, painter: &egui::Painter, inner: Rect
                 |e| e.name.clone(),
             )
         });
-        let (head, rest) = match app.engine.fx().status(Some(track_id), fx, i) {
+        let (head, rest) = match &fx_status {
             _ if rig.is_some() => ("guitar rig".to_owned(), rig_summary(rig.as_ref().unwrap())),
             _ if fx.is_container() => {
                 let n = fx.container_children().len();

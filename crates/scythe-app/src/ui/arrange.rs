@@ -693,7 +693,8 @@ fn track_rows(app: &mut ScytheApp, ui: &mut Ui, rows: Rect, axis: TimeAxis, clip
         if layout.heights[i] <= 0.0 || row.bottom() < rows.top() || row.top() > rows.bottom() {
             continue;
         }
-        let track = app.project.tracks[i].clone();
+        let fx_count = app.project.tracks[i].fx.len();
+        let track = app.track_row(i);
         let row_h = if shows[i] == RowShow::Small { layout.heights[i] } else { track_height(app, &track) };
         let selected = app.is_track_selected(track.id);
         let audible = routing.heard(i);
@@ -757,7 +758,7 @@ fn track_rows(app: &mut ScytheApp, ui: &mut Ui, rows: Rect, axis: TimeAxis, clip
         if has_groups {
             let badge = Rect::from_min_size(pos2(head.right() - 12.0 - db_w - 30.0, dot.y - 8.0), vec2(26.0, 16.0));
             if rows.contains_rect(badge) {
-                crate::ui::groups::badge(app, ui, badge, &track);
+                crate::ui::groups::badge(app, ui, badge, &track.groups);
             }
         }
 
@@ -788,7 +789,7 @@ fn track_rows(app: &mut ScytheApp, ui: &mut Ui, rows: Rect, axis: TimeAxis, clip
             arm.context_menu(|ui| crate::ui::recording::track_menu(app, ui, track.id));
             crate::ui::folders::folder_button(app, ui, btn(3.0), track.id, level);
         }
-        let fx_label = format!("{} fx", track.fx.len());
+        let fx_label = format!("{fx_count} fx");
         let fx_w = widgets::text_width(ui, &fx_label, theme::mono(10.0));
         if full {
             clip.text(
@@ -1015,13 +1016,12 @@ fn draw_item(
     color: Color32,
     dim: bool,
 ) {
-    let Some((_, item)) = app.project.find_item(id) else { return };
+    let Some(item) = app.item_view(id) else { return };
     let x0 = axis.x(item.position);
     let x1 = axis.x(item.end());
     if x1 < lane.left() || x0 > lane.right() {
         return;
     }
-    let Some(item) = app.item_view(id) else { return };
     let (top, bottom) = match item.ypos {
         Some((t, h)) if h > 0.0 && h < 1.0 => {
             let y = |f: f64| lane.top() + 2.0 + f as f32 * (lane.height() - 4.0);
@@ -1074,36 +1074,51 @@ fn draw_item(
     if let Some(take) = item.take() {
         match app.media(take) {
             Some(MediaState::Ready(media)) => {
-                let sr = media.sample_rate() as f64;
-                let media_len = media.frames() as f64 / sr;
-                let mut mesh = Mesh::default();
                 let fill = color.gamma_multiply(0.9 * fade);
                 let visible = wave.intersect(painter.clip_rect());
-                let mid = wave.center().y;
-                let half = wave.height() / 2.0;
-                let mut x = visible.left().floor();
                 let peaks = media.peaks_ready();
-                while let Some(peaks) = peaks
-                    && x < visible.right()
-                {
-                    let t0 = axis.t(x) - item.position;
-                    let t1 = axis.t(x + 1.0) - item.position;
-                    let (Some(s0), Some(s1)) = (
-                        take.source_time(t0, item.looped, media_len),
-                        take.source_time(t1.min(item.length - 1e-9), item.looped, media_len),
-                    ) else {
+                let place = crate::ui::draw_cache::WavePlace {
+                    start: axis.start,
+                    pps: axis.pps,
+                    left: axis.left,
+                    wave,
+                    visible,
+                    fill,
+                    peaks: peaks.is_some(),
+                };
+                let mesh = app.draw_cache.wave(&item, &media, place, || {
+                    let sr = media.sample_rate() as f64;
+                    let media_len = media.frames() as f64 / sr;
+                    let mut mesh = Mesh::default();
+                    let mid = wave.center().y;
+                    let half = wave.height() / 2.0;
+                    let mut x = visible.left().floor();
+                    while let Some(peaks) = peaks
+                        && x < visible.right()
+                    {
+                        let t0 = axis.t(x) - item.position;
+                        let t1 = axis.t(x + 1.0) - item.position;
+                        let (Some(s0), Some(s1)) = (
+                            take.source_time(t0, item.looped, media_len),
+                            take.source_time(t1.min(item.length - 1e-9), item.looped, media_len),
+                        ) else {
+                            x += 1.0;
+                            continue;
+                        };
+                        let (f0, f1) = (s0.min(s1) * sr, s0.max(s1) * sr);
+                        let (lo, hi) = peaks.range(f0, f1.max(f0 + 1.0));
+                        let g = (item.volume * take.volume) as f32;
+                        let top = mid - (hi * g).clamp(-1.0, 1.0) * half;
+                        let bottom = mid - (lo * g).clamp(-1.0, 1.0) * half;
+                        mesh.add_colored_rect(
+                            Rect::from_min_max(pos2(x, top), pos2(x + 1.0, bottom.max(top + 1.0))),
+                            fill,
+                        );
                         x += 1.0;
-                        continue;
-                    };
-                    let (f0, f1) = (s0.min(s1) * sr, s0.max(s1) * sr);
-                    let (lo, hi) = peaks.range(f0, f1.max(f0 + 1.0));
-                    let g = (item.volume * take.volume) as f32;
-                    let top = mid - (hi * g).clamp(-1.0, 1.0) * half;
-                    let bottom = mid - (lo * g).clamp(-1.0, 1.0) * half;
-                    mesh.add_colored_rect(Rect::from_min_max(pos2(x, top), pos2(x + 1.0, bottom.max(top + 1.0))), fill);
-                    x += 1.0;
-                }
-                item_painter.add(Shape::mesh(mesh));
+                    }
+                    mesh
+                });
+                item_painter.add(Shape::Mesh(mesh));
             }
             Some(MediaState::Failed(_)) => {
                 item_painter.text(
@@ -1114,8 +1129,7 @@ fn draw_item(
                     theme::PINK,
                 );
             }
-            None if matches!(&take.source, scythe_core::Source::Raw(c) if c.args().first().is_some_and(|k| k == "CLICK")) =>
-            {
+            None if matches!(&take.source, scythe_core::Source::Raw(c) if source_kind_is(c, "CLICK")) => {
                 let tl = app.project.tempo.timeline();
                 let (t0, t1) = (axis.t(wave.left()).max(item.position), axis.t(wave.right()).min(item.end()));
                 let color = color.gamma_multiply(fade);
@@ -1126,8 +1140,20 @@ fn draw_item(
                 });
             }
             None if app.view.inline_midi.contains(&item.id) => {}
-            None if let Some(notes) = app.item_midi_notes(id) => {
-                draw_midi(&item_painter, wave.expand2(vec2(0.0, 10.0)), axis, &notes, color.gamma_multiply(fade));
+            None if let Some(notes) = app.midi_notes_of(&item) => {
+                let area = wave.expand2(vec2(0.0, 10.0));
+                let color = color.gamma_multiply(fade);
+                let clip = item_painter.clip_rect();
+                let place = crate::ui::draw_cache::NotesPlace {
+                    start: axis.start,
+                    pps: axis.pps,
+                    left: axis.left,
+                    area,
+                    clip,
+                    color,
+                };
+                let mesh = app.draw_cache.notes(id, &notes, place, || midi_mesh(clip, area, axis, &notes, color));
+                item_painter.add(Shape::Mesh(mesh));
             }
             None if take.source.file().is_none() => {
                 item_painter.text(
@@ -1459,16 +1485,28 @@ fn envelopes(app: &mut ScytheApp, ui: &mut Ui, painter: &egui::Painter, lane: Re
     for env in &envs {
         let color = envelope_color(env.kind);
         let alpha = if env.active { 255 } else { 110 };
-        let mut line = Vec::new();
-        let mut x = lane.left().max(painter.clip_rect().left());
-        let right = lane.right().min(painter.clip_rect().right());
-        while x <= right {
-            if let Some(v) = env.value_at(axis.t(x)) {
-                line.push(pos2(x, y_of(env.kind, v)));
+        let stroke = Stroke::new(1.5, with_alpha(color, alpha));
+        let place = crate::ui::draw_cache::LinePlace {
+            start: axis.start,
+            pps: axis.pps,
+            left: axis.left,
+            lane,
+            clip: painter.clip_rect(),
+            stroke,
+        };
+        let shape = app.draw_cache.envelope_line(track_id, env, place, || {
+            let mut line = Vec::new();
+            let mut x = lane.left().max(painter.clip_rect().left());
+            let right = lane.right().min(painter.clip_rect().right());
+            while x <= right {
+                if let Some(v) = env.value_at(axis.t(x)) {
+                    line.push(pos2(x, y_of(env.kind, v)));
+                }
+                x += 2.0;
             }
-            x += 2.0;
-        }
-        painter.add(Shape::line(line, Stroke::new(1.5, with_alpha(color, alpha))));
+            Shape::line(line, stroke)
+        });
+        painter.add(shape);
 
         for (i, p) in env.points.iter().enumerate() {
             let c = pos2(axis.x(p.time), y_of(env.kind, p.value));
@@ -1539,20 +1577,19 @@ fn envelopes(app: &mut ScytheApp, ui: &mut Ui, painter: &egui::Painter, lane: Re
 }
 
 /// Notes as a compact piano roll scaled to the item's pitch range.
-fn draw_midi(
-    painter: &egui::Painter,
+fn midi_mesh(
+    visible: Rect,
     area: Rect,
     axis: TimeAxis,
     notes: &[scythe_core::midi::TimedNote],
     color: Color32,
-) {
-    let Some(lo) = notes.iter().map(|n| n.key).min() else { return };
+) -> Mesh {
+    let mut mesh = Mesh::default();
+    let Some(lo) = notes.iter().map(|n| n.key).min() else { return mesh };
     let hi = notes.iter().map(|n| n.key).max().unwrap_or(lo);
     let rows = (hi - lo) as f32 + 1.0;
     let h = (area.height() / rows).clamp(1.5, 6.0);
     let span = area.height() - h;
-    let visible = painter.clip_rect();
-    let mut mesh = Mesh::default();
     for n in notes {
         let (x0, x1) = (axis.x(n.start), axis.x(n.end).max(axis.x(n.start) + 2.0));
         if x1 < visible.left() || x0 > visible.right() {
@@ -1562,7 +1599,7 @@ fn draw_midi(
         let alpha = 0.45 + 0.55 * n.velocity as f32 / 127.0;
         mesh.add_colored_rect(Rect::from_min_size(pos2(x0, y), vec2(x1 - x0, h)), color.gamma_multiply(alpha));
     }
-    painter.add(Shape::mesh(mesh));
+    mesh
 }
 
 /// Swatches offered for track colours: the redesign palette and a few muted variants.
@@ -1694,4 +1731,13 @@ fn fixed_lanes(
             });
         }
     }
+}
+
+/// Whether the source `chunk` is of `kind` (`SOURCE MIDI`), without tokenizing its header
+/// unless it is quoted.
+fn source_kind_is(chunk: &scythe_core::rpp::Chunk, kind: &str) -> bool {
+    if chunk.header.contains(['"', '\'', '`']) {
+        return chunk.args().first().is_some_and(|k| k == kind);
+    }
+    chunk.header.split_whitespace().nth(1) == Some(kind)
 }

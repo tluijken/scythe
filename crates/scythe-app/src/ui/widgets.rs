@@ -1,7 +1,7 @@
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, pos2, vec2};
 
 use scyeq_ui::widgets::hover_tint;
-pub use scyeq_ui::widgets::{button_info, drag_origin, lighten, text_pill, text_width, truncate};
+pub use scyeq_ui::widgets::{button_info, drag_origin, lighten, text_pill, text_width};
 
 use crate::theme::{self, RAISED_HI, TEXT};
 
@@ -406,4 +406,50 @@ pub fn switch(ui: &mut Ui, rect: Rect, on: bool, accent: Color32) -> Response {
     let knob_x = if on { rect.right() - 11.0 } else { rect.left() + 11.0 };
     painter.circle_filled(pos2(knob_x, rect.center().y), 8.0, TEXT);
     resp
+}
+
+#[derive(Clone)]
+struct Truncated {
+    text: String,
+    font: egui::FontId,
+    max: u32,
+    scale: u32,
+    out: String,
+    used: u64,
+}
+
+#[derive(Clone, Default)]
+struct TruncateCache {
+    swept: u64,
+    entries: std::collections::HashMap<u64, Truncated>,
+}
+
+/// [`scyeq_ui::widgets::truncate`], remembered between frames: shortening a long name lays it
+/// out once per character dropped, which for every item and track on screen is most of a frame.
+/// A result not asked for in the last few seconds is forgotten.
+pub fn truncate(ui: &Ui, text: &str, font: &egui::FontId, max: f32) -> String {
+    const KEEP: u64 = 120;
+    let ctx = ui.ctx();
+    let (pass, scale, max_bits) = (ctx.cumulative_pass_nr(), ctx.pixels_per_point().to_bits(), max.to_bits());
+    let key = egui::epaint::util::hash((text, font, max_bits, scale));
+    let same = |e: &Truncated| e.text == text && e.font == *font && e.max == max_bits && e.scale == scale;
+    let id = egui::Id::unique("scythe-truncate-cache");
+    let hit = ctx.data_mut(|d| {
+        let c = d.get_temp_mut_or_default::<TruncateCache>(id);
+        if pass >= c.swept + KEEP {
+            c.swept = pass;
+            c.entries.retain(|_, e| e.used + KEEP > pass);
+        }
+        let e = c.entries.get_mut(&key).filter(|e| same(e))?;
+        e.used = pass;
+        Some(e.out.clone())
+    });
+    if let Some(out) = hit {
+        return out;
+    }
+    let out = scyeq_ui::widgets::truncate(ui, text, font, max);
+    let entry =
+        Truncated { text: text.to_owned(), font: font.clone(), max: max_bits, scale, out: out.clone(), used: pass };
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<TruncateCache>(id).entries.insert(key, entry));
+    out
 }

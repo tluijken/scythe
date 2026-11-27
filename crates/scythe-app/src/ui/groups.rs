@@ -2,7 +2,7 @@
 //! mixer strips, and the mute/solo/arm/polarity switches that carry over to group followers.
 
 use egui::{Align2, CornerRadius, Rect, Sense, Ui, vec2};
-use scythe_core::groups::{GROUP_COUNT, GroupParam, GroupedControl};
+use scythe_core::groups::{GROUP_COUNT, GroupFlags, GroupParam, GroupedControl};
 use scythe_core::{SoloMode, Track, TrackId};
 
 use crate::app::ScytheApp;
@@ -115,14 +115,14 @@ pub fn solo_button(app: &mut ScytheApp, ui: &mut Ui, rect: Rect, track: &Track) 
 }
 
 /// What a track does in a group, short: "VCA", "Lead", "Follow" or a mix.
-fn role(t: &Track, g: usize) -> Option<&'static str> {
-    let has = |p: GroupParam| t.groups.has(p, g);
+fn role(flags: &GroupFlags, g: usize) -> Option<&'static str> {
+    let has = |p: GroupParam| flags.has(p, g);
     let leads = GroupParam::ALL.iter().any(|p| p.name().ends_with("_LEAD") && has(*p));
     match () {
         _ if has(GroupParam::VcaLead) => Some("VCA"),
         _ if has(GroupParam::VcaFollow) => Some("vca"),
         _ if leads => Some("Lead"),
-        _ if t.groups.groups() & (1 << g) != 0 => Some("Follow"),
+        _ if flags.groups() & (1 << g) != 0 => Some("Follow"),
         _ => None,
     }
 }
@@ -136,14 +136,14 @@ fn group_color(g: usize) -> egui::Color32 {
 
 /// A badge naming the track's first group (a VCA lead marked so); click opens the matrix on
 /// it. Nothing for an ungrouped track.
-pub fn badge(app: &mut ScytheApp, ui: &mut Ui, rect: Rect, track: &Track) {
-    let groups = track.groups.groups();
+pub fn badge(app: &mut ScytheApp, ui: &mut Ui, rect: Rect, flags: &GroupFlags) {
+    let groups = flags.groups();
     if groups == 0 {
         return;
     }
     let first = groups.trailing_zeros() as usize;
     let more = groups.count_ones() > 1;
-    let label = match role(track, first) {
+    let label = match role(flags, first) {
         Some("VCA") => format!("V{}", first + 1),
         _ => format!("G{}{}", first + 1, if more { "+" } else { "" }),
     };
@@ -151,7 +151,7 @@ pub fn badge(app: &mut ScytheApp, ui: &mut Ui, rect: Rect, track: &Track) {
         .filter(|g| groups & (1 << g) != 0)
         .map(|g| {
             let name = app.project.group_name(g).map(|n| format!(" {n}")).unwrap_or_default();
-            format!("Group {}{name}: {}", g + 1, role(track, g).unwrap_or(""))
+            format!("Group {}{name}: {}", g + 1, role(flags, g).unwrap_or(""))
         })
         .collect();
     let color = group_color(first);

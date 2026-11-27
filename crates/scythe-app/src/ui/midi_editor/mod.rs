@@ -110,6 +110,7 @@ impl EditorState {
 }
 
 /// What the editor works on this frame: the active take's source, settings and notes.
+#[derive(Clone)]
 pub(crate) struct Take {
     pub id: ItemId,
     pub name: String,
@@ -140,7 +141,22 @@ impl Take {
     }
 }
 
-pub(crate) fn load(app: &ScytheApp, id: ItemId) -> Option<Take> {
+/// The take of item `id` to edit, read again only when the item or the tempo changed: reading
+/// parses the whole source. The track's note names are read every time.
+pub(crate) fn load(app: &mut ScytheApp, id: ItemId) -> Option<Take> {
+    let item = app.item_view(id)?;
+    let tempo = &app.session.project.tempo;
+    if let Some(mut take) = app.draw_cache.editor_take(&item, tempo) {
+        let (track, _) = app.project.find_item(id)?;
+        take.names = app.project.track(track).map(|t| t.note_names()).unwrap_or_default();
+        return Some(take);
+    }
+    let take = read(app, id)?;
+    app.draw_cache.keep_editor_take(item, app.session.project.tempo.clone(), &take);
+    Some(take)
+}
+
+fn read(app: &ScytheApp, id: ItemId) -> Option<Take> {
     let chunk = app.project.midi_chunk(id)?;
     let src = MidiSource::parse(chunk)?;
     let (track, item) = app.project.find_item(id)?;

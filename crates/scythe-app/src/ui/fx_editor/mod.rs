@@ -180,7 +180,17 @@ pub fn kind(app: &ScytheApp, track: Option<TrackId>, slot: &FxSlot, index: usize
 pub fn kind_at(app: &ScytheApp, owner: &FxOwner, slot: &FxSlot, path: &[usize]) -> Option<Kind> {
     let kind =
         if scythe_engine::scythe_eq::is_slot(slot) { Kind::ScytheEq } else { Kind::of_stock(stock_name(slot)?)? };
-    let status = app.engine.fx().status_at(owner, &chain_slots(app, owner), path).cloned();
+    // `status_at` copies the chain to walk into containers; a slot at the top of a track's or the
+    // master's chain is found without, as every inspector row asks each frame.
+    let top = |track: Option<TrackId>, slots: &[FxSlot]| match path {
+        [i] => slots.get(*i).and_then(|s| app.engine.fx().status(track, s, *i)).cloned(),
+        _ => app.engine.fx().status_at(owner, slots, path).cloned(),
+    };
+    let status = match owner {
+        FxOwner::Track(t) => top(Some(*t), app.project.track(*t).map_or(&[][..], |t| &t.fx[..])),
+        FxOwner::Master => top(None, &app.project.master.fx),
+        _ => app.engine.fx().status_at(owner, &chain_slots(app, owner), path).cloned(),
+    };
     matches!(status, Some(FxStatus::Native(_))).then_some(kind)
 }
 

@@ -116,6 +116,28 @@ pub struct ViewState {
     pub control_api: Option<crate::remote::Serving>,
 }
 
+/// An item as [`ScytheApp::item_view`] found it.
+#[derive(Clone)]
+pub struct ItemView {
+    items: scythe_core::Items,
+    index: usize,
+}
+
+impl ItemView {
+    /// Whether `other` was found in the same state of the same track.
+    pub fn same(&self, other: &ItemView) -> bool {
+        std::ptr::eq(self.items.as_ptr(), other.items.as_ptr()) && self.index == other.index
+    }
+}
+
+impl Deref for ItemView {
+    type Target = Item;
+
+    fn deref(&self) -> &Item {
+        &self.items[self.index]
+    }
+}
+
 /// What a cached MIDI note layout depends on: the item's placement, and the source chunk and
 /// tempo map it was laid out from, compared rather than hashed as every frame draws it.
 struct MidiLayout {
@@ -195,6 +217,7 @@ pub struct ScytheApp {
     /// The running script's graphics window.
     pub script_gfx: crate::ui::gfx_view::ScriptGfxView,
     midi_cache: HashMap<ItemId, MidiLayout>,
+    pub(crate) draw_cache: crate::ui::draw_cache::DrawCache,
     pub ctx: egui::Context,
     /// Plugin editors open in their own windows.
     editors: Vec<OpenEditor>,
@@ -337,6 +360,7 @@ impl ScytheApp {
             script_services: None,
             script_gfx: Default::default(),
             midi_cache: HashMap::new(),
+            draw_cache: Default::default(),
             ctx,
             editors: Vec::new(),
             gfx_views: Vec::new(),
@@ -415,18 +439,39 @@ impl ScytheApp {
         self.project.track(id).cloned()
     }
 
+    /// A copy of the track at `index` for its arrange row, which shows neither its effects nor
+    /// its envelopes: those are left out of the copy, as copying them was most of a frame.
+    pub fn track_row(&mut self, index: usize) -> scythe_core::Track {
+        let t = &mut self.session.project.tracks[index];
+        let fx = std::mem::take(&mut t.fx);
+        let prelude = std::mem::take(&mut t.fx_chain_prelude);
+        let envelopes = std::mem::take(&mut t.envelopes);
+        let row = t.clone();
+        (t.fx, t.fx_chain_prelude, t.envelopes) = (fx, prelude, envelopes);
+        row
+    }
+
     /// Notes of the MIDI item with `id` placed on the timeline, cached until the item or tempo
     /// changes.
+    #[cfg(all(test, feature = "itest"))]
     pub fn item_midi_notes(&mut self, id: ItemId) -> Option<Arc<Vec<TimedNote>>> {
         let project = &self.session.project;
         let (_, item) = project.find_item(id)?;
         midi_layout(&mut self.midi_cache, &project.tempo, item)
     }
 
-    /// A copy of an item to draw it from; its takes' inline sources (MIDI events) are shared,
-    /// not copied.
-    pub fn item_view(&self, id: ItemId) -> Option<Item> {
-        self.project.find_item(id).map(|(_, item)| item.clone())
+    /// The notes of the MIDI `item`, as [`midi_layout`] keeps them.
+    pub fn midi_notes_of(&mut self, item: &Item) -> Option<Arc<Vec<TimedNote>>> {
+        midi_layout(&mut self.midi_cache, &self.session.project.tempo, item)
+    }
+
+    /// The item with `id` to draw it from, as it stands now: it shares its track's items rather
+    /// than copying the item, and edits later in the frame leave it as it was.
+    pub fn item_view(&self, id: ItemId) -> Option<ItemView> {
+        self.project.tracks.iter().find_map(|t| {
+            let index = t.items.iter().position(|i| i.id == id)?;
+            Some(ItemView { items: t.items.clone(), index })
+        })
     }
 
     /// Saves the selected MIDI item's source as a standard MIDI file.

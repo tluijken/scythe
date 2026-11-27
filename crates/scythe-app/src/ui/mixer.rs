@@ -333,20 +333,20 @@ fn strip(
     let db = format!("{} dB", format_db(volume));
     painter.text(pos2(r.center().x, r.bottom() - 14.0), Align2::CENTER_CENTER, db, theme::mono(12.0), TEXT);
     if let StripTarget::Track(id) = target
-        && let Some(t) = app.track_settings(id)
+        && let Some((phase, groups)) = app.project.track(id).map(|t| (t.phase, t.groups))
     {
         // Stacked right of the meters, clear of the dB readout.
         let corner = |left: bool| {
             let y = if left { r.bottom() - 44.0 } else { r.bottom() - 64.0 };
             Rect::from_min_size(pos2(r.right() - 27.0, y), vec2(22.0, 16.0)).intersect(visible)
         };
-        let (bg, fg) = if t.phase { (ACCENT, BG) } else { (RAISED_HI, TEXT_DIM) };
+        let (bg, fg) = if phase { (ACCENT, BG) } else { (RAISED_HI, TEXT_DIM) };
         let flip = widgets::text_pill(ui, corner(true), "\u{00d8}", theme::semibold(11.0), bg, fg)
             .on_hover_text("Invert polarity");
         if flip.clicked() {
             crate::ui::groups::toggle(app, id, scythe_core::groups::GroupedControl::Polarity);
         }
-        crate::ui::groups::badge(app, ui, corner(false), &t);
+        crate::ui::groups::badge(app, ui, corner(false), &groups);
     }
 }
 

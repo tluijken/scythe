@@ -5,6 +5,7 @@ pub mod audio_device;
 pub mod bay;
 pub mod channels;
 mod comp;
+pub mod draw_cache;
 pub mod editing;
 mod envelope_lanes;
 pub mod explorer;
@@ -59,6 +60,7 @@ const TABS_H: f32 = 30.0;
 pub fn frame(app: &mut ScytheApp, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     app.update_meters();
+    app.draw_cache.begin_frame();
     app.tick_editors();
     app.tick_automation();
     app.tick_script();
@@ -678,6 +680,136 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(app.toast(), Some(scythe_chooser::NO_DIALOG));
+    }
+
+    /// Frame time percentiles of the arrange view, mixer and MIDI editor on the project
+    /// `SCYTHE_PROFILE_PROJECT` names, idle, playing, scrolling and zooming:
+    /// `cargo test --release -p scythe-app ui_frame_profile -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "benchmark"]
+    fn ui_frame_profile() {
+        let Some(path) = std::env::var_os("SCYTHE_PROFILE_PROJECT") else { return };
+        let frames: usize = std::env::var("SCYTHE_PROFILE_FRAMES").ok().and_then(|f| f.parse().ok()).unwrap_or(300);
+        let only = std::env::var("SCYTHE_PROFILE_ONLY").unwrap_or_default();
+        let ctx = egui::Context::default();
+        let mut app = ScytheApp::with_devices(ctx.clone(), &Default::default(), true);
+        app.open_path(std::path::Path::new(&path));
+        let t = std::time::Instant::now();
+        while app.media_loading() && t.elapsed() < std::time::Duration::from_secs(300) {
+            app.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Comparing builds wants frames that do not move: silent meters, no playhead.
+        let dump = std::env::var_os("SCYTHE_PROFILE_DUMP").is_some();
+        if dump {
+            app.edit("Mute", |p| {
+                p.tracks.iter_mut().for_each(|t| t.muted = true);
+                p.master.muted = true;
+            });
+        }
+        let midi_item = app.project.tracks.iter().flat_map(|t| t.items.iter()).find(|it| {
+            it.take().is_some_and(
+                |t| matches!(&t.source, scythe_core::Source::Raw(c) if c.args().first().is_some_and(|k| k == "MIDI")),
+            )
+        });
+        let midi_item = midi_item.map(|it| it.id);
+        let scenario = |name: &str, app: &mut ScytheApp, step: &dyn Fn(&mut ScytheApp, usize)| {
+            if (!only.is_empty() && !only.split(',').any(|o| name.starts_with(o)))
+                || (dump && name.ends_with("playing"))
+            {
+                return;
+            }
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 1000.0))),
+                ..Default::default()
+            };
+            let mut times = Vec::with_capacity(frames);
+            for k in 0..frames + 30 {
+                step(app, k);
+                let t = std::time::Instant::now();
+                app.poll();
+                app.idle_audio(true);
+                let out = ctx.run_ui(input(), |ui| frame(app, ui));
+                let texts: Vec<String> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(format!("{:?} {}", t.pos, t.galley.text())),
+                        _ => None,
+                    })
+                    .collect();
+                let prims = std::hint::black_box(ctx.tessellate(out.shapes, out.pixels_per_point));
+                if k >= 30 {
+                    times.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                // The last frame's geometry, without texture coordinates (which follow the order
+                // glyphs reached the font atlas), to compare builds.
+                if k == frames + 29
+                    && let Some(dir) = std::env::var_os("SCYTHE_PROFILE_DUMP")
+                {
+                    use std::fmt::Write;
+                    let mut s = texts.join("\n");
+                    for p in &prims {
+                        let _ = writeln!(s, "clip {:?}", p.clip_rect);
+                        if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+                            for v in &m.vertices {
+                                let _ = writeln!(s, "{:?} {:?}", v.pos, v.color);
+                            }
+                            let _ = writeln!(s, "{:?}", m.indices);
+                        }
+                    }
+                    let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{name}.txt")), s);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            let p = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
+            println!("PROFILE {name:<22} p50 {:8.3} ms  p99 {:8.3} ms  max {:8.3} ms", p(0.5), p(0.99), p(1.0));
+        };
+        let none = |_: &mut ScytheApp, _: usize| {};
+        let toggle = |app: &mut ScytheApp| {
+            if !dump {
+                app.toggle_play();
+            }
+        };
+        scenario("arrange_idle", &mut app, &none);
+        let (start, pps) = (app.view.start, app.view.px_per_sec);
+        let scroll = |app: &mut ScytheApp, k: usize| {
+            let swing = (k % 120) as f64;
+            let back = if swing < 60.0 { swing } else { 120.0 - swing };
+            app.view.start = start + back * 8.0 / pps;
+            app.view.track_scroll = (back * 6.0) as f32;
+        };
+        let zoom = |app: &mut ScytheApp, k: usize| {
+            let swing = (k % 80) as i32;
+            let steps = if swing < 40 { swing } else { 80 - swing };
+            app.view.px_per_sec = pps * 1.06f64.powi(steps);
+        };
+        let reset = |app: &mut ScytheApp| {
+            app.view.start = start;
+            app.view.track_scroll = 0.0;
+            app.view.px_per_sec = pps;
+        };
+        scenario("arrange_scroll", &mut app, &scroll);
+        reset(&mut app);
+        scenario("arrange_zoom", &mut app, &zoom);
+        reset(&mut app);
+        toggle(&mut app);
+        scenario("arrange_playing", &mut app, &none);
+        toggle(&mut app);
+        app.view.show_mixer = true;
+        scenario("mixer_idle", &mut app, &none);
+        toggle(&mut app);
+        scenario("mixer_playing", &mut app, &none);
+        toggle(&mut app);
+        app.view.show_mixer = false;
+        if let Some(id) = midi_item {
+            app.view.midi_editor = Some(id);
+            scenario("midi_editor_idle", &mut app, &none);
+            toggle(&mut app);
+            scenario("midi_editor_playing", &mut app, &none);
+            toggle(&mut app);
+            app.view.midi_editor = None;
+        }
     }
 
     /// Times whole window frames (session poll, `frame`, tessellation) on the project
