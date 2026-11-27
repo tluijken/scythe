@@ -570,6 +570,15 @@ pub enum Step {
     Group(Group),
 }
 
+impl Step {
+    fn latency(&self) -> i64 {
+        match self {
+            Step::Node(n) => n.latency,
+            Step::Group(g) => g.latency,
+        }
+    }
+}
+
 /// A built chain: its steps in order, each a slot or a parallel group.
 #[derive(Default)]
 pub struct FxChain {
@@ -608,6 +617,27 @@ impl FxChain {
         let mut out = Vec::new();
         walk(self, &mut out);
         out
+    }
+
+    /// Nanoseconds the effects of each step have run for so far.
+    pub fn step_cpu(&self) -> Vec<u64> {
+        fn cpu(chain: &FxChain) -> u64 {
+            chain.steps.iter().map(step).sum()
+        }
+        fn step(s: &Step) -> u64 {
+            let members: &[ChainNode] = match s {
+                Step::Node(n) => std::slice::from_ref(n),
+                Step::Group(g) => &g.members,
+            };
+            members
+                .iter()
+                .map(|m| match &m.kind {
+                    NodeKind::Fx(f) => f.fx.cpu.total(),
+                    NodeKind::Container(c) => cpu(&c.chain),
+                })
+                .sum()
+        }
+        self.steps.iter().map(step).collect()
     }
 
     /// The effects, containers' contents included.
@@ -651,20 +681,29 @@ impl FxChain {
         input: &ChainInput,
         position: i64,
         midi: &mut MidiState,
+        pin_bufs: Option<&mut [Vec<f32>]>,
+    ) {
+        self.process_steps(0..self.steps.len(), ch, input, position, midi, pin_bufs);
+    }
+
+    /// Runs `steps` of the chain, `position` being where the whole chain's input is.
+    pub fn process_steps(
+        &self,
+        steps: std::ops::Range<usize>,
+        ch: &mut Channels,
+        input: &ChainInput,
+        position: i64,
+        midi: &mut MidiState,
         mut pin_bufs: Option<&mut [Vec<f32>]>,
     ) {
-        let mut position = position;
-        for step in &self.steps {
+        let before: i64 = self.steps[..steps.start].iter().map(Step::latency).sum();
+        let mut position = position - before;
+        for step in &self.steps[steps] {
             match step {
-                Step::Node(node) => {
-                    node.run_serial(ch, pin_bufs.as_deref_mut(), input, position, midi);
-                    position -= node.latency;
-                }
-                Step::Group(g) => {
-                    g.run(ch, pin_bufs.as_deref_mut(), input, position, midi);
-                    position -= g.latency;
-                }
+                Step::Node(node) => node.run_serial(ch, pin_bufs.as_deref_mut(), input, position, midi),
+                Step::Group(g) => g.run(ch, pin_bufs.as_deref_mut(), input, position, midi),
             }
+            position -= step.latency();
         }
     }
 }

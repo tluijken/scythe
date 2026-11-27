@@ -1,4 +1,6 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel};
 
 use scythe_core::render_settings::{
     Animation, AudioCodec, CdImage, Format, LargeWav, MarkerExport, Normalize, NormalizeSource, RenderSettings, Video,
@@ -10,7 +12,7 @@ use crate::fx::FxRegistry;
 use crate::loudness::LoudnessScan;
 use crate::media::MediaPool;
 use crate::pcmfile::{Container, Embed, Extras, PcmWriter, Sample};
-use crate::render::{MeterRegistry, RenderGraph, RenderScratch};
+use crate::render::{LiveInput, MeterRegistry, RenderGraph, RenderScratch, offline_threads};
 pub use crate::wavcodec::Adpcm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,28 +492,139 @@ fn render_mix(
         }
         graph = build();
     }
-    let mut scratch = RenderScratch::new(project.tracks.len());
-    let mut l = vec![0.0f32; RenderScratch::MAX_BLOCK];
-    let mut r = vec![0.0f32; RenderScratch::MAX_BLOCK];
-    // Master channels 3 and up, for multichannel renders.
-    let mut extra = vec![vec![0.0f32; RenderScratch::MAX_BLOCK]; graph.master_channels - 2];
-    let mut done = 0i64;
+    let max = RenderScratch::MAX_BLOCK;
+    let mut blocks = Vec::new();
     // Pre-roll through the plugin latency so lookahead effects have heard the first frames.
     let mut pre = graph.latency();
     while pre > 0 {
-        let n = graph.block_len(start - pre, (pre as usize).min(l.len()));
-        graph.render(start - pre, &mut l[..n], &mut r[..n], &mut scratch);
+        let n = graph.block_len(start - pre, (pre as usize).min(max));
+        blocks.push((start - pre, n));
         pre -= n as i64;
     }
+    let mut done = 0i64;
     while done < total {
-        let n = graph.block_len(start + done, ((total - done) as usize).min(l.len()));
-        graph.render(start + done, &mut l[..n], &mut r[..n], &mut scratch);
-        graph.master_extra(n, &mut extra);
-        sink(&l[..n], &r[..n], &extra)?;
+        let n = graph.block_len(start + done, ((total - done) as usize).min(max));
+        blocks.push((start + done, n));
         done += n as i64;
-        progress(done as f32 / total as f32);
+    }
+    let emit = |pos: i64, n: usize, l: &[f32], r: &[f32], extra: &[Vec<f32>]| {
+        if pos < start {
+            return Ok(());
+        }
+        sink(&l[..n], &r[..n], extra)?;
+        progress((pos + n as i64 - start) as f32 / total as f32);
+        Ok(())
+    };
+    match graph.all_ahead() {
+        Some(ahead) => pipelined(&ahead, &blocks, project.tracks.len(), emit),
+        None => serial(&graph, &blocks, project.tracks.len(), emit),
+    }
+}
+
+fn serial(
+    graph: &RenderGraph,
+    blocks: &[(i64, usize)],
+    tracks: usize,
+    mut emit: impl FnMut(i64, usize, &[f32], &[f32], &[Vec<f32>]) -> Result<(), BounceError>,
+) -> Result<(), BounceError> {
+    let max = RenderScratch::MAX_BLOCK;
+    let mut scratch = RenderScratch::new(tracks);
+    let (mut l, mut r) = (vec![0.0f32; max], vec![0.0f32; max]);
+    // Master channels 3 and up, for multichannel renders.
+    let mut extra = vec![vec![0.0f32; max]; graph.master_channels - 2];
+    for &(pos, n) in blocks {
+        graph.render(pos, &mut l[..n], &mut r[..n], &mut scratch);
+        graph.master_extra(n, &mut extra);
+        emit(pos, n, &l, &r, &extra)?;
     }
     Ok(())
+}
+
+/// Renders `blocks` on three threads at once, each up to a few blocks ahead of the next: the
+/// tracks, the master effects up to a split, and the master effects after it with whatever
+/// `emit` does with the mix. Every effect still hears each block once and in order, so the mix
+/// is the one `serial` renders. The split goes where it evens out the two master threads'
+/// time once a few blocks have shown what each effect takes; it only ever moves to an earlier
+/// effect, so no effect runs on both threads at once.
+fn pipelined(
+    graph: &RenderGraph,
+    blocks: &[(i64, usize)],
+    tracks: usize,
+    mut emit: impl FnMut(i64, usize, &[f32], &[f32], &[Vec<f32>]) -> Result<(), BounceError>,
+) -> Result<(), BounceError> {
+    type Mix = (Vec<f32>, Vec<f32>, Vec<Vec<f32>>);
+    let max = RenderScratch::MAX_BLOCK;
+    let sink_channels = graph.ahead.as_ref().map_or(0, |p| p.channels);
+    let steps = graph.master_chain.steps.len();
+    let split = AtomicUsize::new(if graph.master_splits() { steps } else { usize::MAX });
+    std::thread::scope(|scope| {
+        let (sinks_tx, sinks_rx) = sync_channel::<Vec<Vec<f32>>>(PIPELINED_BLOCKS);
+        let (sinks_back, sinks_free) = channel();
+        let (mix_tx, mix_rx) = sync_channel::<(Mix, usize)>(PIPELINED_BLOCKS);
+        let (mix_back, mix_free) = channel::<Mix>();
+        for _ in 0..PIPELINED_BLOCKS {
+            let _ = sinks_back.send(vec![vec![0.0f32; max]; sink_channels]);
+            let _ = mix_back.send((vec![0.0; max], vec![0.0; max], vec![vec![0.0; max]; graph.master_channels - 2]));
+        }
+        let split = &split;
+        scope.spawn(move || {
+            let mut scratch = RenderScratch::new(tracks);
+            let input = LiveInput::default();
+            for &(pos, n) in blocks {
+                let Ok(mut sinks) = sinks_free.recv() else { return };
+                graph.render_ahead(pos, n, &mut scratch, &input, &mut sinks, offline_threads(), &|| false);
+                if sinks_tx.send(sinks).is_err() {
+                    return;
+                }
+            }
+        });
+        scope.spawn(move || {
+            let mut scratch = RenderScratch::new(tracks);
+            let input = LiveInput::default();
+            for &(pos, n) in blocks {
+                let (Ok(sinks), Ok((mut l, mut r, mut extra))) = (sinks_rx.recv(), mix_free.recv()) else { return };
+                let upto = split.load(Ordering::Relaxed);
+                graph.render_live_until(pos, &mut l[..n], &mut r[..n], &mut scratch, &input, &sinks, upto);
+                let _ = sinks_back.send(sinks);
+                graph.master_extra(n, &mut extra);
+                if mix_tx.send(((l, r, extra), upto)).is_err() {
+                    return;
+                }
+            }
+        });
+        let input = LiveInput::default();
+        for (k, &(pos, n)) in blocks.iter().enumerate() {
+            let Ok(((mut l, mut r, extra), upto)) = mix_rx.recv() else { break };
+            if upto < steps {
+                graph.render_master(pos, &mut l[..n], &mut r[..n], &input, upto..steps);
+            }
+            emit(pos, n, &l, &r, &extra)?;
+            let _ = mix_back.send((l, r, extra));
+            if k == CALIBRATION_BLOCKS && upto == steps {
+                split.store(even_split(&graph.master_chain.step_cpu()), Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Blocks each thread of an offline render may be ahead of the next.
+const PIPELINED_BLOCKS: usize = 3;
+
+/// Blocks an offline render times the master effects over before splitting them.
+const CALIBRATION_BLOCKS: usize = 8;
+
+/// Where to split steps that took `cpu` so the two parts take about as long (at least one
+/// step in each).
+fn even_split(cpu: &[u64]) -> usize {
+    let total: u64 = cpu.iter().sum();
+    let mut before = 0;
+    let mut best = (u64::MAX, cpu.len());
+    for (s, &c) in cpu.iter().enumerate().take(cpu.len().saturating_sub(1)) {
+        before += c;
+        best = best.min((before.max(total - before), s + 1));
+    }
+    best.1
 }
 
 /// TPDF dither of one LSB, optionally with first-order noise shaping that pushes the error
@@ -768,6 +881,78 @@ mod tests {
             render_blocks(&p, &pool, TimeRange::new(start, start + 0.2), 48_000, sink, |_| {}).unwrap();
             assert!(peak < 10f32.powf(-90.0 / 20.0), "from {start} s: {} dBFS", 20.0 * peak.log10());
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Overlapping the master effects with the next blocks' tracks gives the same samples as
+    /// rendering every block in turn.
+    #[test]
+    fn pipelined_renders_match_serial_ones_bit_for_bit() {
+        use crate::builtin::Builtin;
+        let dir = std::env::temp_dir().join(format!("scythe-bounce-pipelined-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("noise.wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(&src, spec).unwrap();
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for i in 0..96_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let env = if (i / 6000) % 2 == 0 { 0.9 } else { 0.05 };
+            w.write_sample(((x >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * env).unwrap();
+        }
+        w.finalize().unwrap();
+        let mut p = Project::default();
+        let bus = p.add_track("bus");
+        for (name, fx) in [("a", Builtin::Compressor), ("b", Builtin::Delay), ("c", Builtin::Eq)] {
+            let t = p.add_track(name);
+            let track = p.track_mut(t).unwrap();
+            track.fx.push(fx.slot());
+            track.items.push(Item::new(0.1, 1.8, Take::from_file(src.clone())));
+            track.sends.push(scythe_core::Send::new(bus));
+        }
+        p.track_mut(bus).unwrap().fx.push(Builtin::Reverb.slot());
+        p.master.fx.push(Builtin::Limiter.slot());
+        p.master.fx.push(Builtin::Delay.slot());
+        let pool = MediaPool::default();
+        pool.load(&src, 48_000).unwrap();
+
+        let range = TimeRange::new(0.0, 2.5);
+        let mut piped = Vec::new();
+        let sink = |l: &[f32], r: &[f32]| piped.extend(l.iter().zip(r).map(|(&a, &b)| (a, b)));
+        render_blocks(&p, &pool, range, 48_000, sink, |_| {}).unwrap();
+
+        let mut fx = FxRegistry::new(48_000);
+        let graph = RenderGraph::build(&p, &pool, &mut MeterRegistry::default(), &mut fx, 48_000);
+        assert!(graph.all_ahead().is_some());
+        let mut scratch = RenderScratch::new(p.tracks.len());
+        let (mut l, mut r) = (vec![0.0; RenderScratch::MAX_BLOCK], vec![0.0; RenderScratch::MAX_BLOCK]);
+        let mut pos = -graph.latency();
+        while pos < 0 {
+            let n = (-pos as usize).min(l.len());
+            graph.render(pos, &mut l[..n], &mut r[..n], &mut scratch);
+            pos += n as i64;
+        }
+        let mut serial = Vec::new();
+        while pos < 120_000 {
+            let n = ((120_000 - pos) as usize).min(l.len());
+            graph.render(pos, &mut l[..n], &mut r[..n], &mut scratch);
+            serial.extend(l[..n].iter().zip(&r[..n]).map(|(&a, &b)| (a, b)));
+            pos += n as i64;
+        }
+        assert_eq!(piped.len(), serial.len());
+        assert!(serial.iter().any(|s| s.0 != 0.0));
+        let first = piped
+            .iter()
+            .zip(&serial)
+            .position(|(a, b)| a.0.to_bits() != b.0.to_bits() || a.1.to_bits() != b.1.to_bits());
+        assert_eq!(first, None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

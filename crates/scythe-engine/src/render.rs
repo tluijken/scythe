@@ -1225,7 +1225,25 @@ impl RenderGraph {
         sinks: Option<&[Vec<f32>]>,
         parallel: bool,
     ) {
-        self.render_part(start, out_l, out_r, scratch, input, Part::Live(sinks), track_threads(), parallel, &|| false);
+        let part = Part::Live(sinks, usize::MAX);
+        self.render_part(start, out_l, out_r, scratch, input, part, track_threads(), parallel, &|| false);
+    }
+
+    /// Like `render_live` on one thread, running the first `steps` master effects only when
+    /// that is fewer than all of them: [`render_master`](Self::render_master) runs the rest.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_live_until(
+        &self,
+        start: i64,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        scratch: &mut RenderScratch,
+        input: &LiveInput,
+        sinks: &[Vec<f32>],
+        steps: usize,
+    ) {
+        let part = Part::Live(Some(sinks), steps);
+        self.render_part(start, out_l, out_r, scratch, input, part, track_threads(), false, &|| false);
     }
 
     /// Renders the tracks [`AheadPlan`] puts ahead of the playhead over `n` frames from
@@ -1274,7 +1292,7 @@ impl RenderGraph {
         }
         let plan = self.ahead.as_deref();
         let ahead = matches!(part, Part::Ahead(..));
-        let live = matches!(part, Part::Live(_));
+        let live = matches!(part, Part::Live(..));
         // Which tracks this call renders: all, those in the callback, or those ahead.
         let owns = |i: usize| match plan {
             Some(p) if live => p.live[i],
@@ -1313,7 +1331,7 @@ impl RenderGraph {
                     s[..n].fill(0.0);
                 }
             }
-            (Part::Live(Some(sinks)), Some(p)) => self.take_sinks(p, sinks, n, scratch, out_l, out_r),
+            (Part::Live(Some(sinks), _), Some(p)) => self.take_sinks(p, sinks, n, scratch, out_l, out_r),
             _ => {}
         }
         let tracks = self.tracks.len();
@@ -1364,11 +1382,32 @@ impl RenderGraph {
         if ahead {
             return;
         }
+        let steps = self.master_chain.steps.len();
+        let upto = match part {
+            Part::Live(_, upto) => upto.min(steps),
+            _ => steps,
+        };
+        self.render_master(start, out_l, out_r, input, 0..upto);
+    }
+
+    /// The master over the block in `out_l` and `out_r`, from its effects `steps` on: the
+    /// taps before them when they start the chain, and what follows them when they end it.
+    pub fn render_master(
+        &self,
+        start: i64,
+        out_l: &mut [f32],
+        out_r: &mut [f32],
+        input: &LiveInput,
+        steps: std::ops::Range<usize>,
+    ) {
+        let n = out_l.len().min(out_r.len());
         let mut master_aux = self.master_aux.as_ref().and_then(|a| a.0.try_lock().ok());
         let sr = self.sample_rate as f64;
         let taps = &self.master_taps;
-        taps.fill(taps.pre_fx.as_ref(), out_l, out_r, master_aux.as_deref().map(|a| &a[..]), start, sr);
-        if !self.master_chain.is_empty() {
+        if steps.start == 0 {
+            taps.fill(taps.pre_fx.as_ref(), out_l, out_r, master_aux.as_deref().map(|a| &a[..]), start, sr);
+        }
+        if !steps.is_empty() {
             // The master's input is the master effects' latency ahead of the output.
             let position = start + self.master_chain.latency;
             let mut pin_bufs = self.master_pin_bufs.as_ref().and_then(|p| p.0.try_lock().ok());
@@ -1389,13 +1428,11 @@ impl RenderGraph {
             };
             let mut ch = Channels { l: out_l, r: out_r, aux, n };
             let mut midi = MidiState { bufs: None, has: false };
-            self.master_chain.process(
-                &mut ch,
-                &chain_input,
-                position,
-                &mut midi,
-                pin_bufs.as_deref_mut().map(|b| &mut b[..]),
-            );
+            let pin_bufs = pin_bufs.as_deref_mut().map(|b| &mut b[..]);
+            self.master_chain.process_steps(steps.clone(), &mut ch, &chain_input, position, &mut midi, pin_bufs);
+        }
+        if steps.end < self.master_chain.steps.len() {
+            return;
         }
         taps.fill(taps.post_fx.as_ref(), out_l, out_r, master_aux.as_deref().map(|a| &a[..]), start, sr);
         if self.master_meter.probe.active() {
@@ -2306,10 +2343,12 @@ impl RenderGraph {
 }
 
 /// What one render call covers: every track, the tracks the callback renders (with what the
-/// tracks rendered ahead feed them), or the tracks rendered ahead (into sinks of `n` frames).
+/// tracks rendered ahead feed them, and how many of the master effects to run, the master
+/// stopping after them when that is not all), or the tracks rendered ahead (into sinks of `n`
+/// frames).
 enum Part<'a> {
     All,
-    Live(Option<&'a [Vec<f32>]>),
+    Live(Option<&'a [Vec<f32>]>, usize),
     Ahead(&'a mut [Vec<f32>], usize),
 }
 
@@ -2376,6 +2415,12 @@ impl AheadPlan {
                 break;
             }
         }
+        Self::with_live(tracks, live, master_channels, hw)
+    }
+
+    /// The plan with the tracks `live` names rendering in the callback, `None` when that is all
+    /// of them or the sinks would be too wide.
+    fn with_live(tracks: &[RenderTrack], live: Vec<bool>, master_channels: usize, hw: Option<usize>) -> Option<Self> {
         if live.iter().all(|&l| l) {
             return None;
         }
@@ -2419,6 +2464,29 @@ impl RenderGraph {
         let hw = self.hw_bus.is_some().then_some(self.device_channels);
         let ahead = AheadPlan::new(&self.tracks, self.master_channels, hw, forced).map(Arc::new);
         Self { ahead, ..self.clone() }
+    }
+
+    /// This graph with every track rendering ahead and only the master in the callback, for
+    /// offline renders that overlap one block's master effects with the next block's tracks.
+    /// `None` when the sinks would be too wide.
+    pub fn all_ahead(&self) -> Option<Self> {
+        let hw = self.hw_bus.is_some().then_some(self.device_channels);
+        let plan = AheadPlan::with_live(&self.tracks, vec![false; self.tracks.len()], self.master_channels, hw)?;
+        Some(Self { ahead: Some(Arc::new(plan)), ..self.clone() })
+    }
+
+    /// Whether the master effects can run on two threads a block apart, the first ones on one
+    /// block while the others finish the block before: nothing the master touches past its
+    /// first effects (wider channels, pin buffers, taps, the device bus, parameter links) is
+    /// shared with them.
+    pub fn master_splits(&self) -> bool {
+        self.master_chain.steps.len() > 1
+            && self.master_aux.is_none()
+            && self.master_pin_bufs.is_none()
+            && self.hw_bus.is_none()
+            && self.master_taps.pre_fx.is_none()
+            && self.master_taps.post_fx.is_none()
+            && !self.master_chain.links_effects()
     }
 
     /// Adds the sinks the tracks rendered ahead filled to the live tracks, the master and the
@@ -2561,7 +2629,7 @@ fn live_threads() -> &'static Workers {
     POOL.get_or_init(|| Workers::new(track_thread_count(), "scythe-tracks", crate::realtime::request_helper))
 }
 
-fn offline_threads() -> &'static Workers {
+pub(crate) fn offline_threads() -> &'static Workers {
     static POOL: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     POOL.get_or_init(|| Workers::new(track_thread_count(), "scythe-render", || {}))
 }
