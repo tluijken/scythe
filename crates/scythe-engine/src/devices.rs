@@ -284,7 +284,11 @@ impl DeviceThread {
                     queues = self.ready.wait(queues).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            job();
+            // A driver that panics fails only its own job: its reply is dropped, which the
+            // caller reads as a failure, and the jobs queued behind it still run.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                eprintln!("audio device thread: a driver call panicked");
+            }
         }
     }
 }

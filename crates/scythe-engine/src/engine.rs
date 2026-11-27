@@ -891,13 +891,17 @@ impl DeviceOutput {
     /// the fewest the device offers that carry every master channel, never fewer than its
     /// default. The offer was asked for when the device opened.
     fn wanted_channels(&self, master_channels: usize) -> Option<u16> {
-        let want = if master_channels <= self.default_channels as usize {
-            self.default_channels
-        } else {
-            output_channels(&self.supported, self.default_channels, master_channels)
-        };
-        (want != self.config.channels).then_some(want)
+        wanted_channels(&self.supported, self.default_channels, self.config.channels, master_channels)
     }
+}
+
+fn wanted_channels(supported: &[u16], default: u16, playing: u16, master_channels: usize) -> Option<u16> {
+    let want = if master_channels <= default as usize {
+        default
+    } else {
+        output_channels(supported, default, master_channels)
+    };
+    (want != playing).then_some(want)
 }
 
 #[derive(Debug, Clone)]
@@ -1235,19 +1239,23 @@ impl Engine {
             let why = *why;
             let opened = match answer.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the device thread stopped".to_owned()),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the audio driver failed".to_owned()),
                 Ok(opened) => opened,
             };
             self.reopening = None;
             let opened = match (opened, why) {
                 (Ok(opened), _) => opened,
                 (Err(e), Reopen::Asked) => return Some(DeviceEvent::ReopenFailed(e)),
-                (Err(e), _) => {
-                    if why == Reopen::Channels {
-                        eprintln!("audio output with {} channels: {e}", self.device_channels);
-                    }
+                (Err(e), why) => {
                     self.retry_at = Some(now + RETRY_INTERVAL);
-                    return None;
+                    if why == Reopen::Lost {
+                        return None;
+                    }
+                    // The stream was closed to reopen it: the device is lost until a retry
+                    // brings it back, which then says so.
+                    let reason = format!("{} did not reopen: {e}", self.info.name);
+                    self.info.fallback_reason = Some(reason.clone());
+                    return Some(DeviceEvent::Lost(reason));
                 }
             };
             let name = opened.info.name.clone();
@@ -2046,6 +2054,27 @@ fn output_channels(supported: &[u16], default: u16, master_channels: usize) -> u
     fitting.or_else(|| supported.iter().copied().max()).map_or(default, |c| c.max(default))
 }
 
+/// Builds the stream with `config`, else with the device's default channel count. A count the
+/// device refused is no longer `supported`, so the master does not ask for it again on every
+/// sync (see `DeviceOutput::wanted_channels`).
+fn build_or_default<S>(
+    config: &mut StreamConfig,
+    default_channels: u16,
+    supported: &mut Vec<u16>,
+    build: impl Fn(&StreamConfig) -> Result<S, String>,
+) -> Result<S, String> {
+    match build(config) {
+        Ok(stream) => Ok(stream),
+        Err(e) if config.channels != default_channels => {
+            eprintln!("audio output with {} channels: {e}", config.channels);
+            supported.retain(|&c| c != config.channels);
+            config.channels = default_channels;
+            build(config)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The output stream, built but not started. Its callback plays silence and leaves the engine
 /// alone until `taken` is set.
 fn build_stream(
@@ -2120,23 +2149,14 @@ impl Opened {
         let default_channels = config.channels;
         // Asked here, off the session, so a later change of the master's channels can be
         // answered without asking the driver (see `DeviceOutput::wanted_channels`).
-        let supported = supported_channels(&device, format, rate);
+        let mut supported = supported_channels(&device, format, rate);
         if master_channels > default_channels as usize {
             config.channels = output_channels(&supported, default_channels, master_channels);
         }
         let taken = Arc::new(AtomicBool::new(false));
-        let build = |config: &StreamConfig| {
+        let stream = build_or_default(&mut config, default_channels, &mut supported, |config| {
             build_stream(&device, config, format, proc.clone(), transport.clone(), taken.clone())
-        };
-        let stream = match build(&config) {
-            Ok(stream) => stream,
-            Err(e) if config.channels != default_channels => {
-                eprintln!("audio output with {} channels: {e}", config.channels);
-                config.channels = default_channels;
-                build(&config)?
-            }
-            Err(e) => return Err(e),
-        };
+        })?;
         stream.play().map_err(|e| e.to_string())?;
         if request.jack_no_connect {
             crate::devices::jack_disconnect(&format!("cpal_client_{}_out", std::process::id()));
@@ -2415,6 +2435,17 @@ mod tests {
         assert_eq!(output_channels(&[2], 2, 6), 2);
         assert_eq!(output_channels(&[], 2, 6), 2);
         assert_eq!(output_channels(&[2, 4, 8], 8, 4), 8);
+    }
+
+    #[test]
+    fn a_channel_count_the_device_refuses_is_not_asked_for_again() {
+        let mut config = StreamConfig { channels: 4, sample_rate: 48_000, buffer_size: cpal::BufferSize::Default };
+        let mut supported = vec![2, 4];
+        let refuses_more_than_two = |c: &StreamConfig| if c.channels > 2 { Err("refused".to_owned()) } else { Ok(()) };
+        assert_eq!(build_or_default(&mut config, 2, &mut supported, refuses_more_than_two), Ok(()));
+        assert_eq!(config.channels, 2);
+        assert_eq!(wanted_channels(&supported, 2, config.channels, 4), None);
+        assert_eq!(wanted_channels(&[2, 4, 8], 2, 2, 4), Some(4));
     }
 
     #[test]

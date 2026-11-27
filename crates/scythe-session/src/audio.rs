@@ -77,12 +77,12 @@ impl Opening {
         match self.answer.try_recv() {
             Ok(opened) => Some(opened),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("the device thread stopped".into())),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("the audio driver failed".into())),
         }
     }
 
     fn wait(self) -> Result<Engine, String> {
-        self.answer.recv().unwrap_or_else(|_| Err("the device thread stopped".into()))
+        self.answer.recv().unwrap_or_else(|_| Err("the audio driver failed".into()))
     }
 }
 
@@ -280,7 +280,7 @@ impl Session {
         // Many devices allow one stream at a time, so the old one closes before the new opens,
         // and so does any opening of it still under way on the device thread.
         self.engine.release_device();
-        self.drop_change();
+        self.drop_change(purpose);
         let earlier = self.switching.take().and_then(|s| s.previous);
         let previous = earlier.unwrap_or_else(|| self.engine.devices().clone());
         let opening = Opening::start(self, &request, true);
@@ -288,10 +288,14 @@ impl Session {
         Ok(())
     }
 
-    /// Gives up the switch under way, telling the control API when it waited for it.
-    fn drop_change(&mut self) {
-        if self.changing.take().is_some_and(|c| c.purpose == Purpose::Api) {
-            self.api_change_outcome = Some(Err("another switch of the audio device replaced this one".into()));
+    /// Gives up the switch under way for one asked for `by`, telling whoever waits for its
+    /// outcome: the control API, or the window unless its own newer switch will answer it.
+    fn drop_change(&mut self, by: Purpose) {
+        let replaced = || Some(Err("another switch of the audio device replaced this one".into()));
+        match self.changing.take().map(|c| c.purpose) {
+            Some(Purpose::Api) => self.api_change_outcome = replaced(),
+            Some(Purpose::Window) if by != Purpose::Window => self.change_outcome = replaced(),
+            _ => {}
         }
     }
 
@@ -299,7 +303,7 @@ impl Session {
     /// the session runs on its silent clock until they play (see [`Session::start_devices`]).
     pub fn begin_start_devices(&mut self, request: DeviceRequest) {
         self.engine.set_devices(request.clone());
-        self.drop_change();
+        self.drop_change(Purpose::Start);
         let opening = Opening::start(self, &request, true);
         self.changing =
             Some(Change { opening, request: request.clone(), save: false, previous: request, purpose: Purpose::Start });
@@ -857,6 +861,41 @@ mod tests {
         }
         assert_eq!(session.engine.info().host, "ALSA");
         assert!(!session.engine.health().silent, "the previous device came back");
+    }
+
+    fn panicking_driver(pool: Arc<MediaPool>, request: &DeviceRequest, playing: bool) -> Result<Engine, String> {
+        if request.output.as_deref() == Some("panics") {
+            panic!("a driver bug");
+        }
+        open_engine(pool, request, playing)
+    }
+
+    #[test]
+    fn a_driver_that_panics_fails_its_switch_and_the_next_switch_still_opens() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut session) = playing_session(0) else { return };
+        session.opener = panicking_driver;
+        let panics = DeviceRequest { output: Some("panics".into()), ..dummy_at(48_000) };
+        assert_eq!(session.begin_audio_device_change(panics, false), Ok(()));
+        settle(&mut session);
+        assert!(matches!(session.take_device_change(), Some(Err(_))));
+        assert_eq!(session.begin_audio_device_change(dummy_at(32_000), false), Ok(()));
+        settle(&mut session);
+        assert_eq!(session.take_device_change(), Some(Ok(())));
+        assert_eq!(session.engine.sample_rate(), 32_000);
+    }
+
+    #[test]
+    fn a_switch_from_the_window_replaced_by_a_projects_rate_says_so() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut session) = playing_session(0) else { return };
+        session.opener = slow_driver;
+        assert_eq!(session.begin_audio_device_change(dummy_at(44_100), false), Ok(()));
+        assert_eq!(session.start_change(dummy_at(32_000), false, Purpose::ProjectRate(32_000)), Ok(()));
+        assert!(matches!(session.take_device_change(), Some(Err(_))), "the Apply gets an answer");
+        settle(&mut session);
+        assert_eq!(session.take_device_change(), None);
+        assert_eq!(session.engine.sample_rate(), 32_000);
     }
 
     /// Polls the engine's device watch, as the session does, until `done`.
