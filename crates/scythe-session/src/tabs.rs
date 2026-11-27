@@ -125,6 +125,7 @@ impl Session {
         if self.active_tab > index {
             self.active_tab -= 1;
         }
+        self.trim_caches_soon();
         self.remember_tabs();
         true
     }

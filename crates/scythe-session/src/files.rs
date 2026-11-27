@@ -14,7 +14,22 @@ impl Session {
         self.dirty = false;
         self.saved_at = None;
         self.after_load();
+        self.trim_caches_soon();
         self.remember_tabs();
+    }
+
+    /// Lets go of the cached impulse responses, amp models and JSFX programs only closed
+    /// projects used, once the engine has let go of the graphs that played them.
+    pub(crate) fn trim_caches_soon(&mut self) {
+        self.trim_caches_at = Some(Instant::now() + Duration::from_secs(3));
+    }
+
+    pub(crate) fn trim_caches_when_due(&mut self) {
+        if self.trim_caches_at.is_some_and(|t| Instant::now() >= t) {
+            self.trim_caches_at = None;
+            self.engine.release_retired();
+            scythe_engine::trim_caches();
+        }
     }
 
     /// Replaces the project with one built elsewhere (a generated demo, a template).
@@ -25,6 +40,7 @@ impl Session {
         self.dirty = false;
         self.saved_at = None;
         self.after_load();
+        self.trim_caches_soon();
     }
 
     pub fn open_path(&mut self, path: &Path) -> Result<(), String> {
@@ -38,6 +54,7 @@ impl Session {
                 self.dirty = false;
                 self.saved_at = None;
                 self.after_load();
+                self.trim_caches_soon();
                 self.notify(format!("Opened {}", path.display()));
                 self.remember_tabs();
                 Ok(())

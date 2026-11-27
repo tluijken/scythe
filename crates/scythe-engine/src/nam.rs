@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use serde::Deserialize;
 
 use crate::fx::{Effect, ProcessContext};
+use crate::recent::{Lease, Recent};
 
 #[derive(Debug, Deserialize)]
 struct ModelFile {
@@ -778,6 +779,17 @@ pub struct NamModel {
     kernel: Kernel,
     pub sample_rate: Option<f64>,
     pub loudness: Option<f64>,
+    /// Holds the parsed model in [`NamModel::load_cached`]'s cache while this copy runs.
+    cached: Option<Lease>,
+}
+
+/// Models parsed lately, by file and the file's modification time and length.
+type Stamp = (Option<std::time::SystemTime>, u64);
+static PARSED: Recent<(PathBuf, Stamp), NamModel> = Recent::new(16);
+
+/// Lets go of the parsed models no amp runs.
+pub(crate) fn trim_cache() {
+    PARSED.trim();
 }
 
 impl NamModel {
@@ -789,22 +801,10 @@ impl NamModel {
     /// project opened again or moved to another audio device recreates every amp, and parsing
     /// the weights is most of that.
     pub fn load_cached(path: &Path) -> Result<Self, NamError> {
-        const KEPT: usize = 16;
-        type Parsed = Vec<(PathBuf, (Option<std::time::SystemTime>, u64), NamModel)>;
-        static PARSED: Mutex<Parsed> = Mutex::new(Vec::new());
         let meta = std::fs::metadata(path)?;
         let stamp = (meta.modified().ok(), meta.len());
-        let cached = |p: &Parsed| p.iter().find(|(f, s, _)| f == path && *s == stamp).map(|e| e.2.clone());
-        if let Some(model) = cached(&PARSED.lock().unwrap_or_else(|e| e.into_inner())) {
-            return Ok(model);
-        }
-        let model = Self::load(path)?;
-        let mut parsed = PARSED.lock().unwrap_or_else(|e| e.into_inner());
-        parsed.retain(|(f, _, _)| f != path);
-        if parsed.len() >= KEPT {
-            parsed.remove(0);
-        }
-        parsed.push((path.to_owned(), stamp, model.clone()));
+        let (mut model, lease) = PARSED.get_or_build((path.to_owned(), stamp), Self::clone, |(p, _)| Self::load(p))?;
+        model.cached = Some(lease);
         Ok(model)
     }
 
@@ -845,6 +845,7 @@ impl NamModel {
             kernel,
             sample_rate: file.sample_rate,
             loudness: file.metadata.and_then(|m| m.loudness),
+            cached: None,
         };
         model.reset();
         Ok(model)
@@ -1352,6 +1353,30 @@ impl Effect for NamEffect {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_parsed_model_stays_cached_while_an_amp_runs_it() {
+        let dir = std::env::temp_dir().join(format!("scythe-nam-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("amp.nam");
+        let json = r#"{"architecture": "WaveNet",
+            "config": {"layers": [{"input_size": 1, "condition_size": 1, "head_size": 1, "channels": 1,
+              "kernel_size": 2, "dilations": [1], "activation": "Hardtanh", "gated": false, "head_bias": true}],
+              "head_scale": 1.0},
+            "weights": [1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.5]}"#;
+        std::fs::write(&path, json).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+        let key = (path.clone(), (meta.modified().ok(), meta.len()));
+        let amp = NamModel::load_cached(&path).unwrap();
+        let copy = amp.clone();
+        drop(amp);
+        trim_cache();
+        assert!(PARSED.holds(&key), "a copy still runs");
+        drop(copy);
+        trim_cache();
+        assert!(!PARSED.holds(&key));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// The kernels this CPU runs.
     fn kernels() -> Vec<Kernel> {

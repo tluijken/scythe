@@ -51,6 +51,7 @@ pub mod realtime;
 #[path = "realtime_windows.rs"]
 pub mod realtime;
 pub mod reaverb;
+mod recent;
 pub mod record;
 pub mod render;
 pub mod rig;
@@ -75,3 +76,4 @@ pub use devices::DeviceRequest;
 pub use engine::{DeviceEvent, DeviceInfo, Engine, Health, Transport};
 pub use media::{AudioData, Media, MediaPool, MediaState, Peaks};
 pub use meter::Meter;
+pub use recent::trim_caches;

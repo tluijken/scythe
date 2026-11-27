@@ -123,6 +123,9 @@ pub struct Session {
     waker: Waker,
     revision: u64,
     loads: u64,
+    /// When to let go of the cached impulse responses, amp models and JSFX programs that
+    /// only the projects closed before used.
+    trim_caches_at: Option<Instant>,
     select: Option<Selection>,
     notices: Vec<String>,
     /// Label and time of the last edit that later edits of the same control fold into.
@@ -231,6 +234,7 @@ impl Session {
             waker: Arc::new(|| {}),
             revision: 0,
             loads: 0,
+            trim_caches_at: None,
             select: None,
             notices: Vec::new(),
             merge: None,

@@ -240,6 +240,7 @@ impl Session {
     /// Takes in what background work finished, follows up on crossed marker actions, and
     /// auto-saves when it is time.
     pub fn poll(&mut self) {
+        self.trim_caches_when_due();
         self.watch_device();
         self.sample_performance();
         self.autosave();

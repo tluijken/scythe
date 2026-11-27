@@ -4,11 +4,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use crate::clap_host::ParamInfo;
 use crate::eel::{Code, Machine, Vars, compile};
 use crate::fx::{Effect, ProcessContext};
+use crate::recent::{Lease, Recent};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Slider {
@@ -291,56 +291,45 @@ fn blocks(position: i64, n: usize) -> impl Iterator<Item = (usize, usize)> {
 
 /// A JSFX program compiled from its sections' sources, in the order they run.
 struct Compiled {
-    sources: Vec<(&'static str, String)>,
     vars: Vars,
     sections: Vec<(&'static str, Code)>,
     errors: Vec<String>,
 }
 
-impl Compiled {
-    /// Programs kept: compiling a long effect (the loudness meter) takes milliseconds, and
-    /// opening a project creates every instance of it again.
-    const KEPT: usize = 16;
+/// Programs compiled lately, by their sources: compiling a long effect (the loudness meter)
+/// takes milliseconds, and opening a project creates every instance of it again.
+static COMPILED: Recent<Vec<(&'static str, String)>, Compiled> = Recent::new(16);
 
+/// Lets go of the compiled programs no JSFX runs.
+pub(crate) fn trim_cache() {
+    COMPILED.trim();
+}
+
+impl Compiled {
     /// The program for `sources`, compiled again only when none compiled lately has the same
     /// sources; every instance gets variables of its own.
-    fn of(sources: Vec<(&'static str, String)>) -> Self {
-        static COMPILED: Mutex<Vec<Compiled>> = Mutex::new(Vec::new());
-        let cache = || COMPILED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = cache().iter().find(|c| c.sources == sources) {
-            return c.copy();
-        }
-        let compiled = Self::compile(sources);
-        let mut all = cache();
-        all.retain(|c| c.sources != compiled.sources);
-        if all.len() >= Self::KEPT {
-            all.remove(0);
-        }
-        all.push(compiled.copy());
-        compiled
+    fn of(sources: Vec<(&'static str, String)>) -> (Self, Lease) {
+        let Ok(built) =
+            COMPILED.get_or_build(sources, Self::copy, |s| Ok::<_, std::convert::Infallible>(Self::compile(s)));
+        built
     }
 
-    fn compile(sources: Vec<(&'static str, String)>) -> Self {
+    fn compile(sources: &[(&'static str, String)]) -> Self {
         let mut vars = Vars::default();
         let mut functions = HashMap::new();
         let mut sections = Vec::new();
         let mut errors = Vec::new();
-        for (name, src) in &sources {
+        for (name, src) in sources {
             match compile(src, &mut vars, &mut functions) {
                 Ok(code) => sections.push((*name, code)),
                 Err(e) => errors.push(format!("@{name}: {e}")),
             }
         }
-        Self { sources, vars, sections, errors }
+        Self { vars, sections, errors }
     }
 
     fn copy(&self) -> Self {
-        Self {
-            sources: self.sources.clone(),
-            vars: self.vars.detached(),
-            sections: self.sections.clone(),
-            errors: self.errors.clone(),
-        }
+        Self { vars: self.vars.detached(), sections: self.sections.clone(), errors: self.errors.clone() }
     }
 }
 
@@ -377,6 +366,7 @@ pub struct JsfxEffect {
     midi_ran: bool,
     /// Sections that did not compile, which REAPER leaves out and runs the rest.
     pub compile_errors: Vec<String>,
+    _compiled: Lease,
 }
 
 impl JsfxEffect {
@@ -404,7 +394,7 @@ impl JsfxEffect {
             .into_iter()
             .flat_map(|name| all.iter().filter_map(move |secs| secs.get(name).map(|src| (name, src.clone()))))
             .collect();
-        let Compiled { vars, sections: compiled, errors: compile_errors, .. } = Compiled::of(sources);
+        let (Compiled { vars, sections: compiled, errors: compile_errors }, compiled_lease) = Compiled::of(sources);
         let mut vars = vars;
         let mut sections: HashMap<&str, Vec<Code>> = HashMap::new();
         for (name, code) in compiled {
@@ -459,6 +449,7 @@ impl JsfxEffect {
             midi_sent: Default::default(),
             midi_ran: false,
             compile_errors,
+            _compiled: compiled_lease,
         };
         fx.machine.reference = reference;
         fx.machine.data_dirs = fx.script.data_dirs.clone();

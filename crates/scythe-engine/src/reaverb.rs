@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use crate::convolve::{Convolver, Kernel};
 use crate::fx::{Effect, ProcessContext};
 use crate::media::{decode_file, resample};
+use crate::recent::{Lease, Recent};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReaVerbSettings {
@@ -136,28 +137,13 @@ struct Built {
     length: f64,
 }
 
-impl Response {
-    /// Responses kept: reopening a project or changing the audio device recreates every
-    /// ReaVerb, and decoding and transforming the impulse responses again is most of that.
-    const KEPT: usize = 16;
+/// Responses built lately: reopening a project or changing the audio device recreates every
+/// ReaVerb, and decoding and transforming the impulse responses again is most of that.
+static BUILT: Recent<Response, Built> = Recent::new(16);
 
-    fn built() -> std::sync::MutexGuard<'static, Vec<(Response, Built)>> {
-        static BUILT: Mutex<Vec<(Response, Built)>> = Mutex::new(Vec::new());
-        BUILT.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn cached(&self) -> Option<Built> {
-        Self::built().iter().find(|(k, _)| k == self).map(|(_, b)| b.clone())
-    }
-
-    fn keep(self, built: Built) {
-        let mut all = Self::built();
-        all.retain(|(k, _)| *k != self);
-        if all.len() >= Self::KEPT {
-            all.remove(0);
-        }
-        all.push((self, built));
-    }
+/// Lets go of the impulse responses no ReaVerb plays.
+pub(crate) fn trim_cache() {
+    BUILT.trim();
 }
 
 /// An impulse response ready to play: the settings it was built from, a convolver per channel
@@ -171,6 +157,7 @@ pub struct IrSet {
     length: f64,
     /// The stored chunk, patched with edited gains on save.
     chunk: Vec<u8>,
+    _built: Lease,
 }
 
 /// Stretches the impulse response's envelope is kept in, for the editor.
@@ -196,20 +183,13 @@ impl IrSet {
             (meta.as_ref().and_then(|m| m.modified().ok()), meta.map_or(0, |m| m.len()))
         });
         let key = Response { file: resolved, stamp, generators: settings.generators.clone(), sample_rate };
-        let built = match Response::cached(&key) {
-            Some(built) => built,
-            None => {
-                let built = Self::build(&key)?;
-                Response::keep(key, built.clone());
-                built
-            }
-        };
+        let (built, lease) = BUILT.get_or_build(key, Built::clone, Self::build)?;
         let Built { kernels, envelope, length } = built;
         let [left, right] = match kernels {
             Some([l, r]) => [Some(Convolver::with_kernel(l)), Some(Convolver::with_kernel(r))],
             None => [None, None],
         };
-        Ok(Self { settings, left, right, envelope, length, chunk: Vec::new() })
+        Ok(Self { settings, left, right, envelope, length, chunk: Vec::new(), _built: lease })
     }
 
     /// The kernels for the file and generators of `key`, and the response's envelope.

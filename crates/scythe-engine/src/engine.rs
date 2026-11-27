@@ -1371,6 +1371,12 @@ impl Engine {
         let old = self.graph.swap(Arc::new(graph));
         let now = Instant::now();
         self.retired.push_back((now, old));
+        self.release_retired();
+    }
+
+    /// Drops the graphs swapped out long enough ago that the audio thread no longer plays them.
+    pub fn release_retired(&mut self) {
+        let now = Instant::now();
         while self.retired.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(2)) {
             self.retired.pop_front();
         }
