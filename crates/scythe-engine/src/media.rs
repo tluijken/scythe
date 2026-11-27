@@ -434,15 +434,80 @@ impl PhaseTable {
     fn convert_range(&self, kernel: &SincKernel, input: &[f32], from: u64, to: u64, start: u64, out: &mut [f32]) {
         use rayon::prelude::*;
         const CHUNK: usize = 1 << 16;
-        out.par_chunks_mut(CHUNK).enumerate().for_each(|(i, chunk)| {
-            self.convert_into(kernel, input, from, to, start + (i * CHUNK) as u64, chunk);
+        let block = self.lane_block(kernel, from, to).map_or(1, |(lanes, period)| lanes * period as usize);
+        let chunk = (CHUNK / block).max(1) * block;
+        out.par_chunks_mut(chunk).enumerate().for_each(|(i, chunk_out)| {
+            self.convert_into(kernel, input, from, to, start + (i * chunk) as u64, chunk_out);
         });
+    }
+
+    /// How many frames [`Self::convert_lanes`] converts at once, and how far apart they are:
+    /// `period` frames apart read the same kernel row, so a block is `lanes * period` frames.
+    fn lane_block(&self, kernel: &SincKernel, from: u64, to: u64) -> Option<(usize, u64)> {
+        const MAX_PERIOD: u64 = 8192;
+        if self.weights.is_empty() {
+            return None;
+        }
+        let rows = to / self.unit;
+        let period = rows * (2 * kernel.half as u64).div_ceil(rows);
+        let lanes = if has_avx2() { 32 } else { 16 };
+        (period <= MAX_PERIOD && period * from / to <= MAX_PERIOD).then_some((lanes, period))
+    }
+
+    /// Output frames `start..` into `out`: whole blocks of [`Self::lane_block`] where they read
+    /// only the input, the rest four frames at a time.
+    fn convert_into(&self, kernel: &SincKernel, input: &[f32], from: u64, to: u64, start: u64, out: &mut [f32]) {
+        let mut at = 0;
+        if let Some((lanes, period)) = self.lane_block(kernel, from, to) {
+            let block = lanes * period as usize;
+            let mut columns = Vec::new();
+            while at + block <= out.len() {
+                let j = start + at as u64;
+                let first = (j * from / to) as i64 - kernel.half as i64 + 1;
+                let last = ((j + block as u64 - 1) * from / to) as i64 + kernel.half as i64;
+                let target = &mut out[at..at + block];
+                if first >= 0 && last < input.len() as i64 {
+                    self.convert_lanes(kernel, input, from, to, j, period, lanes, &mut columns, target);
+                } else {
+                    self.convert_quads(kernel, input, from, to, j, target);
+                }
+                at += block;
+            }
+        }
+        self.convert_quads(kernel, input, from, to, start + at as u64, &mut out[at..]);
+    }
+
+    /// One block of `lanes * period` output frames from `j` on, every frame's taps inside the
+    /// input. Frame `j + p + l * period` is lane `l` of row `p`: the lanes of a row share its
+    /// kernel weights and read inputs `l * period * from / to` apart, which `columns` lays side
+    /// by side so a lane is a vector element. Each lane adds its taps in the order the other
+    /// paths do, with the same products, so the samples are the same to the bit.
+    #[allow(clippy::too_many_arguments)]
+    fn convert_lanes(
+        &self,
+        kernel: &SincKernel,
+        input: &[f32],
+        from: u64,
+        to: u64,
+        j: u64,
+        period: u64,
+        lanes: usize,
+        columns: &mut Vec<f64>,
+        out: &mut [f32],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if lanes == 32 {
+            // SAFETY: `lane_block` picks 32 lanes only where the CPU has AVX2.
+            return unsafe { lanes_avx2(self, kernel, input, from, to, j, period, columns, out) };
+        }
+        debug_assert_eq!(lanes, 16);
+        lanes_portable::<16>(self, kernel, input, from, to, j, period, columns, out);
     }
 
     /// Output frames `start..` into `out`. Away from the input's ends, frames go four at a
     /// time with an accumulator each: every sum still adds its taps in order, so the samples
     /// match converting one frame at a time, without each addition waiting on the last.
-    fn convert_into(&self, kernel: &SincKernel, input: &[f32], from: u64, to: u64, start: u64, out: &mut [f32]) {
+    fn convert_quads(&self, kernel: &SincKernel, input: &[f32], from: u64, to: u64, start: u64, out: &mut [f32]) {
         let width = 2 * kernel.half;
         let place = |j: u64| ((j * from / to) as i64 - kernel.half as i64 + 1, j * from % to);
         let row = |rem: u64| &self.weights[(rem / self.unit) as usize * width..][..width];
@@ -490,6 +555,68 @@ impl PhaseTable {
         for s in rest {
             *s = one(j);
             j += 1;
+        }
+    }
+}
+
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+unsafe fn lanes_avx2(
+    table: &PhaseTable,
+    kernel: &SincKernel,
+    input: &[f32],
+    from: u64,
+    to: u64,
+    j: u64,
+    period: u64,
+    columns: &mut Vec<f64>,
+    out: &mut [f32],
+) {
+    lanes_portable::<32>(table, kernel, input, from, to, j, period, columns, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn lanes_portable<const L: usize>(
+    table: &PhaseTable,
+    kernel: &SincKernel,
+    input: &[f32],
+    from: u64,
+    to: u64,
+    j: u64,
+    period: u64,
+    columns: &mut Vec<f64>,
+    out: &mut [f32],
+) {
+    let width = 2 * kernel.half;
+    let first = |j: u64| (j * from / to) as usize + 1 - kernel.half;
+    let base = first(j);
+    let stride = (period * from / to) as usize;
+    let rows = first(j + period - 1) - base + width;
+    columns.clear();
+    columns.extend((0..rows).flat_map(|m| (0..L).map(move |l| input[base + m + l * stride] as f64)));
+    let columns = columns.as_chunks::<L>().0;
+    for p in 0..period {
+        let at = j + p;
+        let rem = at * from % to;
+        let weights = &table.weights[(rem / table.unit) as usize * width..][..width];
+        let x = &columns[first(at) - base..][..width];
+        let mut acc = [0.0f64; L];
+        for (x, &w) in x.iter().zip(weights) {
+            for l in 0..L {
+                acc[l] += x[l] * w;
+            }
+        }
+        for (l, a) in acc.into_iter().enumerate() {
+            out[p as usize + l * period as usize] = a as f32;
         }
     }
 }
@@ -1160,6 +1287,64 @@ mod tests {
                 let mut one = [0.0];
                 phases.convert_into(&kernel, &input, from, to, j as u64, &mut one);
                 assert_eq!(whole[j].to_bits(), one[0].to_bits(), "frame {j} of {from} to {to}");
+            }
+        }
+    }
+
+    #[test]
+    fn lane_blocks_match_one_frame_at_a_time() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+        };
+        let cases = [
+            (96, 441, 480),
+            (96, 480, 441),
+            (96, 441, 960),
+            (96, 960, 441),
+            (96, 1, 2),
+            (96, 2, 1),
+            (32, 147, 160),
+            (8, 3, 7),
+            (192, 7, 3),
+            (384, 999, 1000),
+            (16, 1000, 999),
+        ];
+        for (half, from, to) in cases {
+            let input: Vec<f32> =
+                (0..120_000).map(|i| (noise() * if i % 5000 < 50 { 1e-40 } else { 1.0 }) as f32).collect();
+            let kernel = SincKernel::new(from as f64 / to as f64, half, half <= 96);
+            let phases = PhaseTable::new(&kernel, from, to);
+            let frames = input.len() * to as usize / from as usize;
+            let one = |j: usize| {
+                let mut s = [0.0];
+                phases.convert_quads(&kernel, &input, from, to, j as u64, &mut s);
+                s[0]
+            };
+            let whole = phases.convert(&kernel, &input, from, to, frames);
+            let (lanes, period) = phases.lane_block(&kernel, from, to).expect("a lane block");
+            for lanes in [16, lanes] {
+                let block = lanes * period as usize;
+                let mut columns = Vec::new();
+                let mut out = vec![0.0; block];
+                let lo = (half as u64 * to).div_ceil(from) as usize + 3;
+                for j in [lo, frames / 3, frames - block - lo] {
+                    phases.convert_lanes(&kernel, &input, from, to, j as u64, period, lanes, &mut columns, &mut out);
+                    for (k, s) in out.iter().enumerate() {
+                        assert_eq!(
+                            s.to_bits(),
+                            one(j + k).to_bits(),
+                            "{lanes} lanes, frame {} of {from} to {to}",
+                            j + k
+                        );
+                    }
+                }
+            }
+            for (j, s) in whole.iter().enumerate() {
+                assert_eq!(s.to_bits(), one(j).to_bits(), "frame {j} of {from} to {to}");
             }
         }
     }
