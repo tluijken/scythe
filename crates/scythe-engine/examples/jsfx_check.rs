@@ -1,6 +1,7 @@
 //! Compiles every JSFX under the given folders (default: the JSFX search paths) and prints
 //! the ones that do not compile, with the reason; effects with `@gfx` draw one view each.
-//! `--bench name` instead times ten seconds of stereo audio through one effect.
+//! `--bench name [--seconds n]` instead times n (default ten) seconds of stereo audio through
+//! one effect.
 //!
 //! cargo run -p scythe-engine --example jsfx_check [-- dir …] [-- --bench sstillwell/1175]
 
@@ -41,7 +42,9 @@ fn main() {
         };
         let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
         let started = std::time::Instant::now();
-        for b in 0..(10 * 48000 / 512) {
+        let seconds: usize =
+            raw.iter().position(|a| a == "--seconds").and_then(|i| raw.get(i + 1)?.parse().ok()).unwrap_or(10);
+        for b in 0..(seconds * 48000 / 512) {
             for (i, (a, c)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
                 *a = ((b * 512 + i) as f32 * 0.03).sin() * 0.5;
                 *c = *a * 0.7;
@@ -49,7 +52,7 @@ fn main() {
             fx.process(&mut l, &mut r, &ctx);
         }
         let t = started.elapsed().as_secs_f64();
-        println!("{name}: 10 s of audio in {:.1} ms ({:.0}x realtime)", t * 1000.0, 10.0 / t);
+        println!("{name}: {seconds} s of audio in {:.1} ms ({:.0}x realtime)", t * 1000.0, seconds as f64 / t);
         return;
     }
     let args: Vec<PathBuf> = raw.iter().map(PathBuf::from).collect();

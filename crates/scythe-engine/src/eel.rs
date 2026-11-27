@@ -3,6 +3,7 @@
 //! are case-insensitive); `x[i]` addresses the shared memory. User functions are inlined at
 //! each call with their parameters, locals and instance variables renamed, as EEL2 itself does.
 
+mod exec;
 mod files;
 pub mod gfx;
 mod host;
@@ -41,6 +42,7 @@ impl Cells {
         Self { blocks: (0..len >> shift).map(|_| OnceLock::new()).collect(), shift }
     }
 
+    #[inline]
     fn get(&self, i: usize) -> f64 {
         match self.blocks.get(i >> self.shift).and_then(OnceLock::get) {
             Some(b) => f64::from_bits(b[i & ((1 << self.shift) - 1)].load(Ordering::Relaxed)),
@@ -50,9 +52,19 @@ impl Cells {
 
     fn set(&self, i: usize, v: f64) {
         if let Some(block) = self.blocks.get(i >> self.shift) {
-            let b = block.get_or_init(|| (0..1usize << self.shift).map(|_| AtomicU64::new(0)).collect());
+            let b = block.get_or_init(|| self.fresh_block());
             b[i & ((1 << self.shift) - 1)].store(v.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    fn fresh_block(&self) -> Box<[AtomicU64]> {
+        (0..1usize << self.shift).map(|_| AtomicU64::new(0)).collect()
+    }
+
+    /// The first block of variables, allocated if it was not.
+    fn first_block(&self) -> &[AtomicU64; exec::NEAR] {
+        let b = self.blocks[0].get_or_init(|| self.fresh_block());
+        (&**b).try_into().expect("variables come in blocks of NEAR")
     }
 }
 
@@ -1037,9 +1049,22 @@ impl Resolver<'_> {
     }
 }
 
-/// A compiled section.
-#[derive(Debug, Clone)]
-pub struct Code(Arc<Node>);
+/// A compiled section: its tree and the closures it runs as.
+#[derive(Clone)]
+pub struct Code(Arc<(Node, exec::Run)>);
+
+impl Code {
+    fn new(node: Node) -> Self {
+        let run = exec::compile(&node);
+        Self(Arc::new((node, run)))
+    }
+}
+
+impl std::fmt::Debug for Code {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Code").field(&self.0.0).finish()
+    }
+}
 
 /// Compiles `src` against `vars`; functions defined in earlier sections are passed in and the
 /// ones defined here are added.
@@ -1075,6 +1100,9 @@ pub struct Machine {
     /// The `@serialize` stream (file handle 0) while that section runs.
     pub serial: Option<Serial>,
     gfx: gfx::Link,
+    /// Runs code on the tree interpreter, the reference compiled code is checked against.
+    #[doc(hidden)]
+    pub reference: bool,
 }
 
 /// Values `@serialize` reads back (`writing` false) or writes.
@@ -1139,6 +1167,7 @@ impl Machine {
             files: Vec::new(),
             serial: None,
             gfx,
+            reference: false,
         }
     }
 
@@ -1162,6 +1191,7 @@ impl Machine {
             files: Vec::new(),
             serial: None,
             gfx: self.gfx.share(),
+            reference: self.reference,
         }
     }
 
@@ -1335,15 +1365,18 @@ impl Machine {
         self.files.get_mut(i as usize - 1)
     }
 
+    #[inline]
     fn mem_index(x: f64) -> Option<usize> {
         let i = (x + CLOSE).floor();
         (0.0..MEM_SIZE as f64).contains(&i).then_some(i as usize)
     }
 
+    #[inline]
     fn read(&self, at: f64) -> f64 {
         Self::mem_index(at).map_or(0.0, |i| self.mem.get(i))
     }
 
+    #[inline]
     fn write(&self, at: f64, v: f64) {
         if let Some(i) = Self::mem_index(at) {
             self.mem.set(i, v);
@@ -1352,7 +1385,25 @@ impl Machine {
 
     /// Runs `code`; its value is that of its last expression.
     pub fn run(&mut self, code: &Code) -> f64 {
-        self.eval(&code.0)
+        if self.reference {
+            return self.eval(&code.0.0);
+        }
+        let values = self.vars.values.clone();
+        let vars = values.first_block();
+        (code.0.1)(&mut exec::Ctx { vars, m: self })
+    }
+
+    /// The bits of every variable and of the memory written, to compare two machines by.
+    #[doc(hidden)]
+    pub fn fingerprint(&self) -> Vec<u64> {
+        let mut out: Vec<u64> = (0..self.vars.index.len()).map(|i| self.vars.at(i).to_bits()).collect();
+        for (b, block) in self.mem.blocks.iter().enumerate() {
+            if let Some(cells) = block.get() {
+                out.push(b as u64);
+                out.extend(cells.iter().map(|c| c.load(Ordering::Relaxed)));
+            }
+        }
+        out
     }
 
     fn store(&mut self, target: &Node, v: f64) -> f64 {
@@ -1927,12 +1978,14 @@ impl Machine {
     }
 }
 
+#[inline]
 fn truth(x: f64) -> bool {
     x.abs() >= CLOSE
 }
 
 /// A truncating conversion as x86-64's `cvttsd2si` does it: NaN and values out of range
 /// give the most negative integer.
+#[inline]
 fn int(x: f64) -> i64 {
     let limit = 2f64.powi(63);
     if x.is_nan() || !(-limit..limit).contains(&x) { i64::MIN } else { x as i64 }
@@ -1944,12 +1997,15 @@ fn int32(x: f64) -> i32 {
 }
 
 /// REAPER runs JSFX with flush-to-zero: arithmetic results too small to be normal become 0.
+#[inline]
 fn flush(x: f64) -> f64 {
-    if x.is_subnormal() { 0.0f64.copysign(x) } else { x }
+    // Zeros pass too, keeping their sign; one comparison is cheaper than `is_subnormal`.
+    if x.abs() < f64::MIN_POSITIVE { 0.0f64.copysign(x) } else { x }
 }
 
 /// What a checked assignment stores: values with the smallest two exponents (zero, subnormal
 /// and the lowest normal binade), infinities and NaN become 0.
+#[inline]
 fn assign_filter(v: f64) -> f64 {
     let e = (v.to_bits() >> 52) & 0x7ff;
     if e <= 1 || e == 0x7ff { 0.0 } else { v }
@@ -1966,6 +2022,7 @@ fn invsqrt(x: f64) -> f64 {
 /// is not defined for gives the NaN x86 gives (from its C library's functions, measured): the
 /// sign differs per function there, where ARM gives a positive NaN for all, and `sign` tells
 /// them apart. A NaN argument passes through as it is.
+#[inline]
 fn math(b: Builtin, x: f64, y: f64) -> f64 {
     let r = library(b, x, y);
     if !r.is_nan() || x.is_nan() || y.is_nan() {
@@ -1977,6 +2034,7 @@ fn math(b: Builtin, x: f64, y: f64) -> f64 {
     }
 }
 
+#[inline]
 fn library(b: Builtin, x: f64, y: f64) -> f64 {
     use Builtin::*;
     match b {
@@ -2049,6 +2107,7 @@ fn folded_math(b: Builtin, args: &[f64]) -> Option<f64> {
 }
 
 /// An operator as REAPER's JSFX code runs it.
+#[inline]
 fn binop(op: Op, a: f64, b: f64) -> f64 {
     use Op::*;
     match op {
@@ -2076,6 +2135,7 @@ fn fold_value(op: Op, a: f64, b: f64) -> f64 {
 /// not NaN (`0 / 0`, `inf - inf`). ARM's is positive, and `sign` tells them apart.
 const X86_NAN: f64 = f64::from_bits(0xfff8_0000_0000_0000);
 
+#[inline]
 fn arith(op: Op, a: f64, b: f64) -> f64 {
     let r = match op {
         Op::Add => a + b,
@@ -2083,11 +2143,17 @@ fn arith(op: Op, a: f64, b: f64) -> f64 {
         Op::Mul => a * b,
         _ => a / b,
     };
-    if r.is_nan() && !a.is_nan() && !b.is_nan() { X86_NAN } else { r }
+    if r.is_nan() { invalid(r, a, b) } else { r }
+}
+
+#[cold]
+fn invalid(r: f64, a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { r } else { X86_NAN }
 }
 
 /// The operators that run and fold alike. Comparisons follow x86's unordered flags: a NaN
 /// operand makes `<`, `<=`, `==` and `===` true and the others false.
+#[inline]
 fn common(op: Op, a: f64, b: f64) -> f64 {
     use Op::*;
     let unordered = a.is_nan() || b.is_nan();
@@ -2520,5 +2586,155 @@ mod tests {
         assert_eq!((var(&m, "y"), var(&m, "z")), (5.0, 97.0 * 256.0 + 98.0), "the rightmost operand is assigned");
         assert_eq!((var(&m, "w"), var(&m, "n"), var(&m, "same")), (2.0, 2.0, 1.0));
         assert_eq!((var(&m, "hit"), var(&m, "v")), (1.0, 42.0));
+    }
+
+    #[test]
+    fn flush_and_arithmetic_keep_their_definitions() {
+        let values = [
+            0.0,
+            -0.0,
+            1e-310,
+            -1e-310,
+            5e-324,
+            f64::MIN_POSITIVE,
+            -f64::MIN_POSITIVE,
+            1.0,
+            -2.5,
+            1e308,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            X86_NAN,
+        ];
+        for a in values {
+            let flushed = if a.is_subnormal() { 0.0f64.copysign(a) } else { a };
+            assert_eq!(flush(a).to_bits(), flushed.to_bits(), "{a}");
+            for b in values {
+                for op in [Op::Add, Op::Sub, Op::Mul, Op::Div] {
+                    let r = match op {
+                        Op::Add => a + b,
+                        Op::Sub => a - b,
+                        Op::Mul => a * b,
+                        _ => a / b,
+                    };
+                    let r = if r.is_nan() && !a.is_nan() && !b.is_nan() { X86_NAN } else { r };
+                    assert_eq!(arith(op, a, b).to_bits(), r.to_bits(), "{a} {op:?} {b}");
+                }
+            }
+        }
+    }
+
+    struct Gen(u64);
+
+    impl Gen {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+
+        fn pick<'a>(&mut self, of: &[&'a str]) -> &'a str {
+            of[self.below(of.len() as u64) as usize]
+        }
+
+        fn place(&mut self, depth: u32) -> String {
+            match self.below(6) {
+                0 => format!("m[{}]", self.expr(depth + 1)),
+                1 => format!("m[{}][{}]", self.pick(&["0", "3", "a"]), self.expr(depth + 1)),
+                2 => "far".into(),
+                _ => self.pick(&["a", "b", "c", "d", "e"]).into(),
+            }
+        }
+
+        fn expr(&mut self, depth: u32) -> String {
+            if depth > 4 {
+                return self.leaf();
+            }
+            match self.below(16) {
+                0..=3 => self.leaf(),
+                4..=6 => {
+                    let op = self.pick(&[
+                        "+", "-", "*", "/", "%", "^", "|", "&", "~", "<<", ">>", "==", "===", "!=", "!==", "<", ">",
+                        "<=", ">=", "&&", "||",
+                    ]);
+                    format!("({} {op} {})", self.expr(depth + 1), self.expr(depth + 1))
+                }
+                7 => {
+                    let op = self.pick(&["=", "+=", "-=", "*=", "/=", "%=", "^=", "|=", "&=", "~="]);
+                    format!("({} {op} {})", self.place(depth), self.expr(depth + 1))
+                }
+                8 => format!("{}({})", self.pick(&["-", "!"]), self.expr(depth + 1)),
+                9 => format!("({} ? {} : {})", self.expr(depth + 1), self.expr(depth + 1), self.expr(depth + 1)),
+                10 => format!("({} ? {})", self.expr(depth + 1), self.expr(depth + 1)),
+                11 => {
+                    let f = self.pick(&[
+                        "sin", "cos", "tan", "asin", "acos", "atan", "sqrt", "exp", "log", "log10", "floor", "ceil",
+                        "abs", "sqr", "sign", "invsqrt", "rand",
+                    ]);
+                    format!("{f}({})", self.expr(depth + 1))
+                }
+                12 => {
+                    let f = self.pick(&["atan2", "pow", "min", "max"]);
+                    format!("{f}({}, {})", self.expr(depth + 1), self.expr(depth + 1))
+                }
+                13 => format!("loop(({}) % 4, {})", self.expr(depth + 1), self.expr(depth + 1)),
+                14 => format!(
+                    "(k{depth} = 0; while (k{depth} += 1; {}; k{depth} < {}))",
+                    self.expr(depth + 1),
+                    self.below(5)
+                ),
+                _ => format!("({}; {}; {})", self.expr(depth + 1), self.expr(depth + 1), self.expr(depth + 1)),
+            }
+        }
+
+        fn leaf(&mut self) -> String {
+            match self.below(4) {
+                0 => self.pick(&["0", "1", "0.5", "-3", "2", "1000000", "0.000001", "$pi", "0x7fffffff"]).into(),
+                1 => format!("m[{}]", self.pick(&["0", "1", "a", "-1", "8388607.99999"])),
+                2 => "far".into(),
+                _ => self.pick(&["a", "b", "c", "d", "e", "spl0", "slider1"]).into(),
+            }
+        }
+    }
+
+    /// Random programs leave the same variables and memory on compiled code as on the tree
+    /// interpreter, from starting values that include NaN, infinity and subnormals.
+    #[test]
+    fn compiled_code_matches_the_tree_interpreter() {
+        let starts = [0.0, 1.0, -2.5, f64::NAN, f64::INFINITY, 1e-310, 1e300, 7.0];
+        let mut g = Gen(0x2545_f491_4f6c_dd1d);
+        for program in 0..1000 {
+            let src: Vec<String> = (0..1 + g.below(6)).map(|_| g.expr(0)).collect();
+            let src = format!(
+                "function f(x) instance(s) local(t) (t = x * 2; s += t; s); {}; q = a.f(b); r = f(q);",
+                src.join(";\n")
+            );
+            let mut vars = Vars::default();
+            for name in ["a", "b", "c", "d", "e"] {
+                vars.slot(name);
+            }
+            for i in vars.index.len()..exec::NEAR {
+                vars.slot(&format!("filler{i}"));
+            }
+            let code = compile(&src, &mut vars, &mut HashMap::new()).unwrap_or_else(|e| panic!("{e}\n{src}"));
+            let far = vars.slot("far");
+            assert!(far >= exec::NEAR, "`far` lies past the first block");
+            let mut fast = Machine::new(vars.detached());
+            let mut tree = Machine::new(vars);
+            tree.reference = true;
+            for m in [&mut fast, &mut tree] {
+                for (i, name) in ["a", "b", "c", "d", "e", "far", "spl0", "slider1"].into_iter().enumerate() {
+                    let slot = m.vars.slot(name);
+                    m.vars.put(slot, starts[(program + i) % starts.len()]);
+                }
+                m.write(1.0, starts[program % starts.len()]);
+            }
+            for _ in 0..3 {
+                let (x, y) = (fast.run(&code), tree.run(&code));
+                assert_eq!(x.to_bits(), y.to_bits(), "{src}");
+                assert!(fast.fingerprint() == tree.fingerprint(), "{src}");
+            }
+        }
     }
 }

@@ -383,6 +383,22 @@ impl JsfxEffect {
     /// Compiles `script` and runs `@init` and `@slider` with `values` (one per slider, `None`
     /// for the default).
     pub fn new(script: Script, values: &[Option<f64>], sample_rate: u32) -> Result<Self, String> {
+        Self::build(script, values, sample_rate, false)
+    }
+
+    /// The effect running on the tree interpreter, to check the compiled code against.
+    #[doc(hidden)]
+    pub fn new_reference(script: Script, values: &[Option<f64>], sample_rate: u32) -> Result<Self, String> {
+        Self::build(script, values, sample_rate, true)
+    }
+
+    /// The bits of the effect's variables and memory; see [`Machine::fingerprint`].
+    #[doc(hidden)]
+    pub fn fingerprint(&self) -> Vec<u64> {
+        self.machine.fingerprint()
+    }
+
+    fn build(script: Script, values: &[Option<f64>], sample_rate: u32, reference: bool) -> Result<Self, String> {
         let all: Vec<&HashMap<String, String>> = script.imported.iter().chain([&script.sections]).collect();
         let sources: Vec<(&'static str, String)> = ["init", "slider", "block", "sample", "serialize", "gfx"]
             .into_iter()
@@ -444,6 +460,7 @@ impl JsfxEffect {
             midi_ran: false,
             compile_errors,
         };
+        fx.machine.reference = reference;
         fx.machine.data_dirs = fx.script.data_dirs.clone();
         fx.machine.set_image_dirs(fx.script.folder.iter().cloned().collect());
         fx.machine.file_sliders = fx
