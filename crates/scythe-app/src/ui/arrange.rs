@@ -1074,8 +1074,8 @@ fn draw_item(
     if let Some(take) = item.take() {
         match app.media(take) {
             Some(MediaState::Ready(media)) => {
-                let sr = media.audio.sample_rate as f64;
-                let media_len = media.audio.frames() as f64 / sr;
+                let sr = media.sample_rate() as f64;
+                let media_len = media.frames() as f64 / sr;
                 let mut mesh = Mesh::default();
                 let fill = color.gamma_multiply(0.9 * fade);
                 let visible = wave.intersect(painter.clip_rect());

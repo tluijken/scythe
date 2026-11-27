@@ -126,6 +126,92 @@ pub fn decode_spans(path: &Path, spans: &[(f64, f64)], pad: usize) -> Result<Spa
     Ok(Spans { audio, read, to_end })
 }
 
+/// An uncompressed file kept open to read any of its frames, exactly as [`decode`] gives them:
+/// what media streamed from disk plays from.
+pub struct Reader {
+    stream: Stream,
+    channels: usize,
+    frames: usize,
+}
+
+impl Reader {
+    /// `None` when the file cannot be read in parts (compressed, or no frame count or channel
+    /// count in its header).
+    pub fn open(path: &Path) -> Result<Option<Self>, Error> {
+        let stream = Stream::open(path)?;
+        if !stream.seekable() || stream.mpeg {
+            return Ok(None);
+        }
+        let channels = stream
+            .format
+            .default_track(TrackType::Audio)
+            .and_then(|t| t.codec_params.as_ref())
+            .and_then(|p| p.audio())
+            .and_then(|p| p.channels.as_ref())
+            .map_or(0, |c| c.count());
+        match (stream.frames, stream.rate) {
+            (Some(frames), Some(rate)) if channels > 0 && rate > 0 => Ok(Some(Self { stream, channels, frames })),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.stream.rate.unwrap_or(0)
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    /// Reads frames `from..from + out[c].len()` into `out`, one buffer per channel; frames past
+    /// the end of the file are left silent. Answers the frames read.
+    pub fn read(&mut self, from: usize, out: &mut [Vec<f32>]) -> Result<usize, Error> {
+        use symphonia::core::formats::{SeekMode, SeekTo};
+        let len = out.first().map_or(0, Vec::len);
+        out.iter_mut().for_each(|c| c.fill(0.0));
+        if from >= self.frames || len == 0 {
+            return Ok(0);
+        }
+        let to = SeekTo::Timestamp {
+            ts: symphonia::core::units::Timestamp::new(from as i64),
+            track_id: self.stream.track_id,
+        };
+        match self.stream.format.seek(SeekMode::Accurate, to) {
+            Ok(_) => {}
+            Err(SymphoniaError::SeekError(_)) => return Ok(0),
+            Err(e) => return Err(Error::Decode(e.to_string())),
+        }
+        self.stream.decoder.reset();
+        let end = from + len;
+        let mut stop = from;
+        while let Some(packet) = self.stream.next_packet()? {
+            let at = packet.pts.get().max(0) as usize;
+            if at >= end {
+                break;
+            }
+            let Some(frames) = self.stream.decode_packet(&packet)? else { continue };
+            let (a, b) = (at.max(from), (at + frames).min(end));
+            if a >= b {
+                continue;
+            }
+            for (dst, src) in out.iter_mut().zip(&self.stream.planes) {
+                if b <= src.len() + at {
+                    dst[a - from..b - from].copy_from_slice(&src[a - at..b - at]);
+                }
+            }
+            stop = stop.max(b);
+            if b == end {
+                break;
+            }
+        }
+        Ok(stop - from)
+    }
+}
+
 /// An opened file's audio track and its decoder.
 struct Stream {
     format: Box<dyn symphonia::core::formats::FormatReader>,

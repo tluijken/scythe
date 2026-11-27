@@ -646,40 +646,9 @@ impl Peaks {
     pub const DEFAULT_RESOLUTION: usize = 256;
 
     pub fn compute(data: &AudioData, frames_per_peak: usize) -> Self {
-        let frames = data.frames();
-        let n = frames.div_ceil(frames_per_peak);
-        let (mut min, mut max) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        let scale = 1.0 / data.channels.len().max(1) as f32;
-        let mut sum = vec![0f32; frames_per_peak.min(frames)];
-        for block in 0..n {
-            let (from, to) = (block * frames_per_peak, ((block + 1) * frames_per_peak).min(frames));
-            let sum = &mut sum[..to - from];
-            if let Some((first, rest)) = data.channels.split_first() {
-                sum.copy_from_slice(&first[from..to]);
-                for c in rest {
-                    sum.iter_mut().zip(&c[from..to]).for_each(|(s, x)| *s += x);
-                }
-            }
-            let (mut lo, mut hi) = (0f32, 0f32);
-            for &s in sum.iter() {
-                lo = lo.min(s * scale);
-                hi = hi.max(s * scale);
-            }
-            min.push(lo);
-            max.push(hi);
-        }
-        let mut coarser: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
-        loop {
-            let (lo, hi) = coarser.last().map_or((&min, &max), |(l, h)| (l, h));
-            if lo.len() <= 1 {
-                break;
-            }
-            let halve =
-                |v: &[f32], f: fn(f32, f32) -> f32| v.chunks(2).map(|p| p.iter().copied().fold(p[0], f)).collect();
-            let level = (halve(lo, f32::min), halve(hi, f32::max));
-            coarser.push(level);
-        }
-        Self { frames_per_peak, min, max, coarser }
+        let mut peaks = PeaksBuilder::new(frames_per_peak, data.channels.len(), data.frames());
+        peaks.push(&data.channels);
+        peaks.finish()
     }
 
     /// Min/max over the frame range `[from, to)` of the source.
@@ -726,12 +695,73 @@ impl Peaks {
     }
 }
 
-/// A decoded file at the engine's sample rate, ready for the audio thread.
+/// [`Peaks`] computed from consecutive chunks of the audio, each a whole number of peaks long
+/// but the last, so a streamed file need not be in memory at once.
+struct PeaksBuilder {
+    frames_per_peak: usize,
+    scale: f32,
+    min: Vec<f32>,
+    max: Vec<f32>,
+    sum: Vec<f32>,
+}
+
+impl PeaksBuilder {
+    fn new(frames_per_peak: usize, channels: usize, frames: usize) -> Self {
+        let n = frames.div_ceil(frames_per_peak);
+        Self {
+            frames_per_peak,
+            scale: 1.0 / channels.max(1) as f32,
+            min: Vec::with_capacity(n),
+            max: Vec::with_capacity(n),
+            sum: vec![0f32; frames_per_peak.min(frames)],
+        }
+    }
+
+    fn push(&mut self, channels: &[Vec<f32>]) {
+        let (frames, fpp, scale) = (channels.first().map_or(0, Vec::len), self.frames_per_peak, self.scale);
+        for block in 0..frames.div_ceil(fpp) {
+            let (from, to) = (block * fpp, ((block + 1) * fpp).min(frames));
+            let sum = &mut self.sum[..to - from];
+            if let Some((first, rest)) = channels.split_first() {
+                sum.copy_from_slice(&first[from..to]);
+                for c in rest {
+                    sum.iter_mut().zip(&c[from..to]).for_each(|(s, x)| *s += x);
+                }
+            }
+            let (mut lo, mut hi) = (0f32, 0f32);
+            for &s in sum.iter() {
+                lo = lo.min(s * scale);
+                hi = hi.max(s * scale);
+            }
+            self.min.push(lo);
+            self.max.push(hi);
+        }
+    }
+
+    fn finish(self) -> Peaks {
+        let (min, max) = (self.min, self.max);
+        let mut coarser: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+        loop {
+            let (lo, hi) = coarser.last().map_or((&min, &max), |(l, h)| (l, h));
+            if lo.len() <= 1 {
+                break;
+            }
+            let halve =
+                |v: &[f32], f: fn(f32, f32) -> f32| v.chunks(2).map(|p| p.iter().copied().fold(p[0], f)).collect();
+            let level = (halve(lo, f32::min), halve(hi, f32::max));
+            coarser.push(level);
+        }
+        Peaks { frames_per_peak: self.frames_per_peak, min, max, coarser }
+    }
+}
+
+/// A file at the engine's sample rate, ready for the audio thread: decoded into memory, or
+/// streamed from disk while it plays.
 #[derive(Debug)]
 pub struct Media {
     pub path: PathBuf,
     pub source_rate: u32,
-    pub audio: Arc<AudioData>,
+    body: Body,
     /// Only the parts a render reads were decoded: the rest is silent, and the audio may end
     /// before the file does.
     pub partial: bool,
@@ -741,12 +771,22 @@ pub struct Media {
     peaks_started: std::sync::atomic::AtomicBool,
 }
 
+#[derive(Debug)]
+enum Body {
+    Memory(Arc<AudioData>),
+    Stream(Arc<crate::stream::StreamedAudio>),
+}
+
 impl Media {
     pub fn new(path: PathBuf, source_rate: u32, audio: Arc<AudioData>) -> Self {
+        Self::with_body(path, source_rate, Body::Memory(audio))
+    }
+
+    fn with_body(path: PathBuf, source_rate: u32, body: Body) -> Self {
         Self {
             path,
             source_rate,
-            audio,
+            body,
             partial: false,
             spans: Vec::new(),
             peaks: std::sync::OnceLock::new(),
@@ -754,8 +794,55 @@ impl Media {
         }
     }
 
+    /// The audio, when it is decoded into memory.
+    pub fn audio(&self) -> Option<&Arc<AudioData>> {
+        match &self.body {
+            Body::Memory(a) => Some(a),
+            Body::Stream(_) => None,
+        }
+    }
+
+    /// The file streamed from disk, when it is.
+    pub fn stream(&self) -> Option<&Arc<crate::stream::StreamedAudio>> {
+        match &self.body {
+            Body::Memory(_) => None,
+            Body::Stream(s) => Some(s),
+        }
+    }
+
+    /// Every frame in memory: the audio when it is there, else read from disk (slow; for worker
+    /// threads, and not kept).
+    pub fn whole(&self) -> Result<Arc<AudioData>, MediaError> {
+        match &self.body {
+            Body::Memory(a) => Ok(a.clone()),
+            Body::Stream(s) => s.read_whole().map(Arc::new),
+        }
+    }
+
+    /// The engine's rate, which the audio runs at.
+    pub fn sample_rate(&self) -> u32 {
+        match &self.body {
+            Body::Memory(a) => a.sample_rate,
+            Body::Stream(s) => s.sample_rate(),
+        }
+    }
+
+    pub fn frames(&self) -> usize {
+        match &self.body {
+            Body::Memory(a) => a.frames(),
+            Body::Stream(s) => s.frames(),
+        }
+    }
+
+    pub fn channel_count(&self) -> usize {
+        match &self.body {
+            Body::Memory(a) => a.channels.len(),
+            Body::Stream(s) => s.channels(),
+        }
+    }
+
     pub fn duration(&self) -> f64 {
-        self.audio.duration()
+        self.frames() as f64 / self.sample_rate().max(1) as f64
     }
 
     /// Whether every one of `spans` (seconds) was decoded.
@@ -767,7 +854,16 @@ impl Media {
     /// The waveform, computed on first use (slow for a long file; the loaders compute it on
     /// their own threads once the audio is ready).
     pub fn peaks(&self) -> &Peaks {
-        self.peaks.get_or_init(|| Peaks::compute(&self.audio, Peaks::DEFAULT_RESOLUTION))
+        self.peaks.get_or_init(|| match &self.body {
+            Body::Memory(a) => Peaks::compute(a, Peaks::DEFAULT_RESOLUTION),
+            Body::Stream(s) => {
+                let mut peaks = PeaksBuilder::new(Peaks::DEFAULT_RESOLUTION, s.channels(), s.frames());
+                if let Err(e) = s.for_each_chunk(Peaks::DEFAULT_RESOLUTION << 12, |c| peaks.push(c)) {
+                    eprintln!("waveform of {}: {e}", self.path.display());
+                }
+                peaks.finish()
+            }
+        })
     }
 
     /// The waveform once computed.
@@ -781,6 +877,9 @@ pub enum MediaState {
     Ready(Arc<Media>),
     Failed(String),
 }
+
+/// Files that take less memory than this decoded stay in memory rather than stream.
+pub const STREAM_MIN_BYTES: u64 = 1 << 20;
 
 /// The threads media decodes and converts on: one core is left free and they run at a lower
 /// priority, so loading a set while it plays leaves the audio and the UI their time.
@@ -813,7 +912,8 @@ fn media_threads() -> &'static rayon::ThreadPool {
 }
 
 /// Decoded media keyed by path. Decoding is slow, so `load` is meant for worker threads; the
-/// audio thread only ever sees `Arc<AudioData>` handed over in a render graph.
+/// audio thread only ever sees the audio, or the pages of a streamed file, handed over in a
+/// render graph.
 #[derive(Debug, Default)]
 pub struct MediaPool {
     entries: Mutex<HashMap<PathBuf, MediaState>>,
@@ -833,6 +933,10 @@ pub struct MediaPool {
     background_peaks: bool,
     /// Called when a waveform computed on the media threads is ready, for a window to draw it.
     peaks_waker: Mutex<Option<PeaksWaker>>,
+    /// Files at least this many bytes decoded are streamed from disk as they play instead of
+    /// decoded into memory; 0 while nothing streams.
+    stream_min: std::sync::atomic::AtomicU64,
+    streams: Arc<crate::stream::Streams>,
     /// The project time partly decoded files were read for (`load_for_render`); `None` while
     /// every file is whole.
     window: Mutex<Option<Vec<(f64, f64)>>>,
@@ -871,6 +975,51 @@ impl MediaPool {
     pub fn with_disk_cache(mut self, cache: Option<crate::media_cache::DiskCache>) -> Self {
         self.disk = cache;
         self
+    }
+
+    /// Streams long files from disk as they play, from now on: for the pool a session plays
+    /// from. Uncompressed files at the engine's rate stream from where they lie, others from
+    /// their entry in the disk cache (decoded once).
+    pub fn set_streaming(&self, on: bool) {
+        self.set_stream_min_bytes(if on { STREAM_MIN_BYTES } else { 0 });
+    }
+
+    /// Streams the files that take at least `bytes` decoded, from now on; 0 streams none.
+    pub fn set_stream_min_bytes(&self, bytes: u64) {
+        self.stream_min.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn streams(&self) -> &Arc<crate::stream::Streams> {
+        &self.streams
+    }
+
+    /// The file streamed from disk, when that is what `path` plays from: from where it lies,
+    /// or from its disk cache `entry`.
+    fn open_stream(&self, path: &Path, rate: u32, entry: Option<&Path>) -> Option<Media> {
+        use crate::stream::StreamedAudio;
+        if crate::video::is_video_file(path) {
+            return None;
+        }
+        let min = self.stream_min.load(std::sync::atomic::Ordering::Relaxed);
+        let big = |frames: usize, channels: usize| (frames * channels * 4) as u64 >= min;
+        let underruns = self.streams.underruns.clone();
+        if let Some(s) = StreamedAudio::open_pcm(path, rate, underruns.clone()) {
+            return big(s.frames(), s.channels())
+                .then(|| Media::with_body(path.to_owned(), rate, Body::Stream(Arc::new(s))));
+        }
+        let entry = entry?;
+        let header = self.disk.as_ref()?.header(entry)?;
+        if header.rate != rate || !big(header.frames, header.channels) {
+            return None;
+        }
+        let s = StreamedAudio::open_raw(
+            path,
+            entry,
+            crate::media_cache::HEADER,
+            (rate, header.channels, header.frames),
+            underruns,
+        )?;
+        Some(Media::with_body(path.to_owned(), header.source_rate, Body::Stream(Arc::new(s))))
     }
 
     /// Computes each file's waveform on the media threads once its audio is ready.
@@ -924,17 +1073,17 @@ impl MediaPool {
             return Some(done);
         }
         let base = self.ready(path).filter(|m| !m.partial)?;
-        let rate = base.audio.sample_rate;
+        let rate = base.sample_rate();
         let audio = media_threads().install(|| {
             if processing.shifts() {
-                let shifted = crate::stretch::apply(&base.audio, processing);
+                let shifted = crate::stretch::apply(&*base.whole().ok()?, processing);
                 if processing.rate == 1.0 {
                     Some(shifted)
                 } else {
                     resample_rate(&shifted, rate as f64 * processing.rate, rate, self.resample).ok()
                 }
             } else if base.source_rate == rate {
-                resample_rate(&base.audio, rate as f64 * processing.rate, rate, self.resample).ok()
+                resample_rate(&*base.whole().ok()?, rate as f64 * processing.rate, rate, self.resample).ok()
             } else {
                 // One conversion from the file's own rate, as REAPER does, rather than two.
                 let raw = decode_file(path).ok()?;
@@ -957,7 +1106,8 @@ impl MediaPool {
             return Some(done);
         }
         let base = self.ready(path).filter(|m| !m.partial)?;
-        let audio = Arc::new(media_threads().install(|| crate::warp::render(&base.audio, warp, self.resample)));
+        let whole = base.whole().ok()?;
+        let audio = Arc::new(media_threads().install(|| crate::warp::render(&whole, warp, self.resample)));
         self.warped.lock().unwrap().insert((path.to_owned(), warp.key()), audio.clone());
         Some(audio)
     }
@@ -1001,8 +1151,13 @@ impl MediaPool {
             return Ok(m);
         }
         let stamp = stamp(path);
+        let streaming = self.stream_min.load(std::sync::atomic::Ordering::Relaxed) > 0;
         let result = media_threads().install(|| -> Result<_, MediaError> {
             let cached = self.disk.as_ref().and_then(|c| Some((c, c.entry_path(path, engine_rate, self.resample)?)));
+            let entry = cached.as_ref().map(|(_, e)| e.as_path());
+            if streaming && let Some(m) = self.open_stream(path, engine_rate, entry) {
+                return Ok(Arc::new(m));
+            }
             let (source_rate, audio) = match cached.as_ref().and_then(|(c, entry)| c.read(entry)) {
                 Some(hit) => (hit.source_rate, hit.audio),
                 None => {
@@ -1015,9 +1170,17 @@ impl MediaPool {
                     };
                     if let Some((cache, entry)) = &cached
                         && crate::media_cache::worth_keeping(path, source_rate, engine_rate)
-                        && let Err(e) = cache.write(entry, source_rate, &audio)
                     {
-                        eprintln!("media cache: cannot keep {}: {e}", path.display());
+                        match cache.write(entry, source_rate, &audio) {
+                            // Decoded once, it plays from the cache from now on.
+                            Ok(()) if streaming => {
+                                if let Some(m) = self.open_stream(path, engine_rate, Some(entry)) {
+                                    return Ok(Arc::new(m));
+                                }
+                            }
+                            Ok(()) => {}
+                            Err(e) => eprintln!("media cache: cannot keep {}: {e}", path.display()),
+                        }
                     }
                     (source_rate, audio)
                 }
@@ -1025,6 +1188,11 @@ impl MediaPool {
             Ok(Arc::new(Media::new(path.to_owned(), source_rate, Arc::new(audio))))
         });
         self.store(path, stamp, &result);
+        if let Ok(m) = &result
+            && let Some(s) = m.stream()
+        {
+            self.streams.register(s);
+        }
         if self.background_peaks
             && let Ok(m) = &result
         {
@@ -1459,10 +1627,10 @@ mod tests {
                 let converts = mode == ResampleMode::R8brain && rate != 48_000;
                 assert_eq!(part.partial, !converts, "{mode:?} at {rate}");
                 if part.partial {
-                    assert!(part.audio.frames() < whole.audio.frames() * 3 / 4, "{mode:?} at {rate}");
+                    assert!(part.frames() < whole.frames() * 3 / 4, "{mode:?} at {rate}");
                 }
                 let r = rate as usize;
-                for (w, p) in whole.audio.channels.iter().zip(&part.audio.channels) {
+                for (w, p) in whole.audio().unwrap().channels.iter().zip(&part.audio().unwrap().channels) {
                     let read = 2 * r..3 * r;
                     let same = w[read.clone()].iter().zip(&p[read]).all(|(a, b)| a.to_bits() == b.to_bits());
                     assert!(same, "{mode:?} at {rate}");
@@ -1484,10 +1652,10 @@ mod tests {
         let pool = MediaPool::default();
         let media = pool.load_spans(&path, 48_000, &[(1.5, 2.5)], true).unwrap();
         assert!(!media.partial);
-        assert_eq!(*media.audio, decode_file(&path).unwrap());
+        assert_eq!(**media.audio().unwrap(), decode_file(&path).unwrap());
         let unlooped = MediaPool::default().load_spans(&path, 48_000, &[(1.5, 2.5)], false).unwrap();
         assert!(unlooped.partial);
-        assert_eq!(unlooped.audio.frames(), 2 * 48_000, "the span ends at the file's end");
+        assert_eq!(unlooped.frames(), 2 * 48_000, "the span ends at the file's end");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1576,6 +1744,38 @@ mod tests {
         assert_eq!(parts.audio.channels[0].len(), 8_000);
         assert!(parts.audio.channels[0].capacity() < 16_000, "{}", parts.audio.channels[0].capacity());
         assert_eq!(parts.audio.channels[0], decode_file(&path).unwrap().channels[0]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A long file streams from where it lies at the engine's rate, and from its disk cache
+    /// entry at another (decoded once, then never read whole again); either way every frame
+    /// and the waveform come out as decoding gives them, and a short file stays in memory.
+    #[test]
+    fn long_files_stream_from_the_file_or_the_cache() {
+        let dir = scratch("stream");
+        let path = dir.join("long.wav");
+        write_wav(&path, 16_000, &[noise(200_000, 3), noise(200_000, 5)]);
+        let short = dir.join("short.wav");
+        write_wav(&short, 16_000, &[noise(1_000, 7)]);
+        let cache = || Some(crate::media_cache::DiskCache::new(dir.join("cache"), 1 << 30));
+        for rate in [16_000, 8_000] {
+            let memory = MediaPool::default().load(&path, rate).unwrap();
+            for _ in 0..2 {
+                let pool = MediaPool::default().with_disk_cache(cache());
+                pool.set_stream_min_bytes(64 << 10);
+                let media = pool.load(&path, rate).unwrap();
+                let s = media.stream().expect("streams");
+                assert_eq!(s.resident(), 0, "nothing is read until it plays");
+                assert_eq!((media.frames(), media.sample_rate(), media.source_rate), (memory.frames(), rate, 16_000));
+                assert_eq!(*media.whole().unwrap(), **memory.audio().unwrap());
+                assert_eq!(media.peaks(), memory.peaks());
+                let page = s.ensure(1).unwrap();
+                let page = page.as_deref().unwrap();
+                let whole = memory.audio().unwrap();
+                assert_eq!(page.channels[1][..], whole.channels[1][crate::stream::PAGE..2 * crate::stream::PAGE + 1]);
+                assert!(pool.load(&short, rate).unwrap().audio().is_some());
+            }
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

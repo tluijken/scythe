@@ -139,8 +139,8 @@ fn peaks(session: &Session, item: u64, from: Option<f64>, to: Option<f64>, width
                 answer.state = PeaksState::Loading;
                 return Ok(json(answer));
             };
-            let sr = media.audio.sample_rate as f64;
-            let media_len = media.audio.frames() as f64 / sr;
+            let sr = media.sample_rate() as f64;
+            let media_len = media.frames() as f64 / sr;
             let gain = (it.volume * take.volume) as f32;
             let step = (to - from) / width as f64;
             for column in 0..width {

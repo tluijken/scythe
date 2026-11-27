@@ -48,6 +48,10 @@ pub struct PerfMeter {
     /// Device xruns and blocks that took longer than their budget, since the start.
     pub xruns: u64,
     pub overloads: u64,
+    /// Times media streamed from disk came too late and an item played silence, since the
+    /// start.
+    #[serde(default)]
+    pub media_underruns: u64,
     /// The tracks' CPU added up, in percent of one core.
     pub tracks_cpu: f64,
     /// Every track in project order, then the master when it has effects.
@@ -154,6 +158,7 @@ impl Session {
             block_ms: round(block_ms),
             xruns: health.xruns,
             overloads: health.overloads,
+            media_underruns: health.media_underruns,
             tracks_cpu: (tracks.iter().map(|t| t.cpu).sum::<f64>() * 10.0).round() / 10.0,
             tracks,
             ..Default::default()

@@ -285,6 +285,10 @@ pub struct HealthInfo {
     pub reason: Option<String>,
     /// Times the device came back after going away.
     pub reconnects: u64,
+    /// Times media streamed from disk was not read in time, so an item played silence for a
+    /// moment, since the start.
+    #[serde(default)]
+    pub media_underruns: u64,
     /// How the audio thread is scheduled, once it has run.
     #[serde(default)]
     pub realtime: Option<RealtimeInfo>,
@@ -323,6 +327,7 @@ pub fn health(session: &Session) -> HealthInfo {
         status: if h.silent { "silent" } else { "running" }.into(),
         reason: h.reason,
         reconnects: h.reconnects,
+        media_underruns: h.media_underruns,
         realtime: h.realtime.map(|r| RealtimeInfo {
             policy: r.policy.into(),
             priority: r.priority,

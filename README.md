@@ -320,6 +320,10 @@ the undo step it made, and the light by the title pulsing while it measures the 
   each track and effect takes.
 - **Anticipative FX** as REAPER's: tracks without live input render up to 200 ms ahead on worker
   threads while armed tracks and what they feed stay at the device block; ALSA periods 2-8.
+- **Media streamed from disk** while playing, as REAPER reads it: a set opens without decoding
+  its files into memory; a prefetch thread reads ahead of the playhead, the loop start and the
+  edit cursor, and a page that comes too late silences only its item (counted in the health
+  report). Compressed files and files at another rate stream from the decoded-media cache.
 
 ## How Scythe is verified
 

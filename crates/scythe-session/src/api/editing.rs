@@ -408,7 +408,7 @@ pub fn item_transients(session: &Session, item: ItemId, settings: TransientSetti
     let Some((_, it)) = session.project.find_item(item) else { return Vec::new() };
     let Some(take) = it.take() else { return Vec::new() };
     let Some(MediaState::Ready(media)) = session.media(take) else { return Vec::new() };
-    let audio = &media.audio;
+    let Ok(audio) = media.whole() else { return Vec::new() };
     let rate = audio.sample_rate;
     let media_len = audio.duration();
     let frames = (it.length * rate as f64) as usize;

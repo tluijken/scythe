@@ -1016,7 +1016,7 @@ impl ScytheApp {
     pub fn reverse_item(&mut self) {
         let Some(id) = self.sel.item else { return };
         let media_len = self.project.find_item(id).and_then(|(_, it)| it.take()).and_then(|t| match self.media(t) {
-            Some(MediaState::Ready(m)) => Some(m.audio.frames() as f64 / m.audio.sample_rate as f64),
+            Some(MediaState::Ready(m)) => Some(m.duration()),
             _ => None,
         });
         let Some(media_len) = media_len else {

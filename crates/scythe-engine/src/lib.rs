@@ -60,6 +60,7 @@ pub mod scan_cache;
 pub mod scythe_eq;
 pub mod shifters;
 pub mod stock;
+pub mod stream;
 pub mod stretch;
 pub mod synth;
 pub mod turtle;

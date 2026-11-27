@@ -109,6 +109,16 @@ impl Transport {
         f64::from_bits(self.play_rate.load(Ordering::Relaxed))
     }
 
+    /// The frame playback goes on from (a pending seek's), the loop when it is on, and the
+    /// sample rate: where streamed media is read ahead.
+    pub(crate) fn stream_position(&self) -> (i64, Option<(i64, i64)>, u32) {
+        let seek = self.seek.load(Ordering::Relaxed);
+        let pos = if seek == NO_SEEK { self.position.load(Ordering::Relaxed) } else { seek };
+        let looping = self.loop_enabled.load(Ordering::Relaxed);
+        let range = looping.then(|| (self.loop_start.load(Ordering::Relaxed), self.loop_end.load(Ordering::Relaxed)));
+        (pos, range, self.sample_rate)
+    }
+
     /// How long rendered audio takes to reach the speakers, as the device reports it.
     pub fn output_latency(&self) -> f64 {
         f64::from_bits(self.output_latency.load(Ordering::Relaxed))
@@ -956,6 +966,8 @@ pub struct Health {
     pub reason: Option<String>,
     /// Times the device came back after being lost or missing.
     pub reconnects: u64,
+    /// Times media streamed from disk was not read in time and an item played silence.
+    pub media_underruns: u64,
     /// How the thread rendering the audio is scheduled, once it has run.
     pub realtime: Option<crate::realtime::Realtime>,
 }
@@ -1030,6 +1042,8 @@ pub struct Engine {
     /// Anticipative FX: settings and counters shared with the callback and the worker.
     ahead: Arc<crate::ahead::AheadShared>,
     _ahead_worker: crate::ahead::AheadWorker,
+    /// Reads streamed media ahead of where the graph plays.
+    _stream: crate::stream::PrefetchThread,
     /// Tracks whose effects are being tweaked (an editor open, a parameter changed lately),
     /// rendered live so the change is heard within a block, and until when.
     touched: std::collections::HashMap<scythe_core::TrackId, Instant>,
@@ -1340,6 +1354,7 @@ impl Engine {
             silent: matches!(self.output, Output::Null { .. }),
             reason: self.info.fallback_reason.clone(),
             reconnects: self.reconnects,
+            media_underruns: self.pool.streams().underruns(),
             realtime: crate::realtime::status(),
         }
     }
@@ -1485,6 +1500,10 @@ impl Engine {
         Self {
             ahead: ahead_shared,
             _ahead_worker: ahead_worker,
+            _stream: crate::stream::PrefetchThread::start(
+                crate::stream::Demand { graph: graph.clone(), transport: transport.clone() },
+                pool.streams().clone(),
+            ),
             touched: Default::default(),
             graph,
             transport,
@@ -1639,8 +1658,9 @@ impl Engine {
         self.fx.retain(project);
         self.fx.project_dir = project.path.as_deref().and_then(std::path::Path::parent).map(Into::into);
         let rate = self.info.sample_rate;
-        let graph =
+        let mut graph =
             RenderGraph::build_with_click(project, &self.pool, &mut self.meters, &mut self.fx, rate, self.click_output);
+        graph.stream_waits = false;
         self.device_channels = graph.device_channels;
         if let Output::Device(out) = &self.output
             && out.wanted_channels(graph.device_channels).is_some()
@@ -1656,6 +1676,7 @@ impl Engine {
             false => graph.with_forced_live(&|id| self.touched.contains_key(&id)),
         };
         self.swap_graph(graph);
+        self.pool.streams().wake();
         self.set_loop(project.loop_enabled, project.time_selection);
         self.sync_cues(project);
     }
@@ -1992,6 +2013,7 @@ impl Engine {
     pub fn seek(&self, seconds: f64) {
         let frames = (seconds.max(0.0) * self.info.sample_rate as f64 / self.transport.play_rate()).round() as i64;
         self.transport.seek.store(frames, Ordering::Relaxed);
+        self.pool.streams().wake();
     }
 
     pub fn set_loop(&self, enabled: bool, range: Option<TimeRange>) {
@@ -2728,6 +2750,93 @@ mod tests {
             }
             out
         })
+    }
+
+    /// Plays `p` live in 256-frame blocks from `pool` with the prefetch thread's rounds run
+    /// before each block, keeping unwanted pages for `keep`: from frame 4000, jumping to
+    /// `seek` at block 200, then looping `looped` from its start at block 400. The output and
+    /// the pages in memory at the end.
+    fn play_streamed(
+        p: &Project,
+        pool: &MediaPool,
+        keep: Duration,
+        seek: i64,
+        looped: (i64, i64),
+    ) -> (Vec<f32>, usize) {
+        let transport = Arc::new(Transport::new(8000));
+        let mut graph = RenderGraph::build(p, pool, &mut MeterRegistry::default(), &mut FxRegistry::new(8000), 8000);
+        graph.stream_waits = false;
+        let streams: Vec<_> = graph
+            .tracks
+            .iter()
+            .flat_map(|t| &t.items)
+            .filter_map(|i| match &i.audio {
+                crate::render::ItemAudio::Stream(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        let graph = Arc::new(ArcSwap::from_pointee(graph));
+        let (_senders, feeds) = feeds();
+        let mut proc = Processor::new(graph.clone(), transport.clone(), feeds);
+        proc.set_outputs(2);
+        let demand = crate::stream::Demand { graph: graph.clone(), transport: transport.clone() };
+        let mut prefetch = crate::stream::Prefetcher::new(demand, pool.streams().clone());
+        prefetch.keep_for(keep);
+        transport.position.store(4000, Ordering::Relaxed);
+        transport.playing.store(true, Ordering::Relaxed);
+        let (mut out, mut resident) = (Vec::new(), 0);
+        for b in 0..900 {
+            match b {
+                200 => transport.seek.store(seek, Ordering::Relaxed),
+                400 => {
+                    transport.loop_start.store(looped.0, Ordering::Relaxed);
+                    transport.loop_end.store(looped.1, Ordering::Relaxed);
+                    transport.loop_enabled.store(true, Ordering::Relaxed);
+                    transport.seek.store(looped.0, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            prefetch.tick();
+            let mut buf = vec![0.0f32; 512];
+            proc.write_interleaved(&mut buf, 2);
+            out.extend_from_slice(&buf);
+            resident = streams.iter().map(|s| s.resident()).sum();
+        }
+        (out, resident)
+    }
+
+    #[test]
+    fn streamed_media_plays_live_as_decoded_media_through_seeks_and_loops() {
+        use scythe_core::{Item, Take};
+        let dir = std::env::temp_dir().join(format!("scythe-engine-stream-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |p: &Project, min: u64| {
+            let pool = MediaPool::default();
+            pool.set_stream_min_bytes(min);
+            for f in p.tracks.iter().flat_map(|t| &t.items).filter_map(|i| i.take()?.source.file().cloned()) {
+                pool.load(&f, 8000).unwrap();
+            }
+            pool
+        };
+        // Every kind of item, and one long file jumped far into and looped over a page boundary.
+        let varied = crate::render::tests::streaming_project(&dir);
+        let long = dir.join("long.wav");
+        crate::render::tests::write_varied_wav(&long, 8000, 2, 300_000, 16);
+        let mut single = Project { tempo: scythe_core::TempoMap::constant(120.0, 4, 4), ..Project::default() };
+        let t = single.add_track("t");
+        single.track_mut(t).unwrap().items.push(Item::new(0.0, 37.0, Take::from_file(long)));
+        for (p, seek, looped) in [(&varied, 70_000, (60_000, 70_500)), (&single, 240_000, (160_000, 168_000))] {
+            let (memory, streamed) = (load(p, 0), load(p, 1));
+            let (expected, _) = play_streamed(p, &memory, Duration::ZERO, seek, looped);
+            let (live, resident) = play_streamed(p, &streamed, Duration::ZERO, seek, looped);
+            assert!(expected.iter().any(|s| s.abs() > 0.1));
+            assert!(live == expected, "first difference at {:?}", live.iter().zip(&expected).position(|(a, b)| a != b));
+            assert_eq!(streamed.streams().underruns(), 0);
+            // Only the pages around the playhead (and the loop start) stay in memory.
+            let (_, kept) = play_streamed(p, &load(p, 1), Duration::from_secs(3600), seek, looped);
+            assert!(resident < kept, "{resident} pages in memory, {kept} when none are dropped");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

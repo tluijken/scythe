@@ -419,7 +419,10 @@ impl Session {
                     Some(a) => a,
                     None => return,
                 },
-                None => media.audio.clone(),
+                None => match media.whole() {
+                    Ok(a) => a,
+                    Err(_) => return,
+                },
             };
             let ratio = processing.map_or(1.0, |p| p.length_ratio());
             preview.play(&path, audio, start * ratio);

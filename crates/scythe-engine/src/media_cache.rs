@@ -27,6 +27,19 @@ pub struct DiskCache {
     limit: u64,
 }
 
+/// Bytes before an entry's audio: magic, format, source rate, rate, channels (4 bytes each)
+/// and frames (8); the audio follows, one channel after another, as little-endian floats.
+pub const HEADER: u64 = 32;
+
+/// What an entry holds, as its header says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Header {
+    pub source_rate: u32,
+    pub rate: u32,
+    pub channels: usize,
+    pub frames: usize,
+}
+
 /// One entry: the file's own sample rate and its audio at the engine's rate.
 pub struct Entry {
     pub source_rate: u32,
@@ -68,6 +81,25 @@ impl DiskCache {
         Some(self.dir.join(format!("{:016x}.scymedia", h.0)))
     }
 
+    /// An entry's header, without its audio; `None` when there is none or its length does not
+    /// match it. Marks the entry used.
+    pub fn header(&self, entry: &Path) -> Option<Header> {
+        let mut file = File::open(entry).ok()?;
+        let len = file.metadata().ok()?.len();
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic).ok()?;
+        if &magic != MAGIC || read_u32(&mut file)? != FORMAT {
+            return None;
+        }
+        let (source_rate, rate, channels) = (read_u32(&mut file)?, read_u32(&mut file)?, read_u32(&mut file)?);
+        let frames = read_u64(&mut file)?;
+        if HEADER + channels as u64 * frames * 4 != len {
+            return None;
+        }
+        let _ = File::options().write(true).open(entry).and_then(|f| f.set_modified(SystemTime::now()));
+        Some(Header { source_rate, rate, channels: channels as usize, frames: frames as usize })
+    }
+
     /// Reads an entry; `None` when there is none or it does not read back whole.
     pub fn read(&self, entry: &Path) -> Option<Entry> {
         let file = File::open(entry).ok()?;
@@ -80,8 +112,7 @@ impl DiskCache {
         }
         let (source_rate, sample_rate, channels) = (read_u32(&mut r)?, read_u32(&mut r)?, read_u32(&mut r)?);
         let frames = read_u64(&mut r)?;
-        // The header: magic, format, source rate, rate, channels (4 bytes each) and frames (8).
-        if 32 + channels as u64 * frames * 4 != len {
+        if HEADER + channels as u64 * frames * 4 != len {
             return None;
         }
         let mut bytes = vec![0u8; frames as usize * 4];

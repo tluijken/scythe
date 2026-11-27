@@ -11,6 +11,7 @@ use scythe_core::{ChannelMode, Envelope, EnvelopeKind, Fade, FxSlot, HwOut, Proj
 use crate::chain::{BufferedChain, ChainInput, ChainIo, Channels, FxChain, MidiState};
 use crate::fx::{FxOwner, FxRegistry, ProcessContext};
 use crate::media::{AudioData, MediaPool};
+use crate::stream::{PAGE, StreamedAudio};
 use crate::workers::Workers;
 
 use crate::loudness::Loudness;
@@ -113,6 +114,8 @@ impl GainAutomation {
 #[derive(Debug, Clone)]
 pub enum ItemAudio {
     Media(Arc<AudioData>),
+    /// A long file streamed from disk as it plays.
+    Stream(Arc<StreamedAudio>),
     /// A metronome source (RPP `<SOURCE CLICK`): its clicks as project frames, each with whether
     /// it starts a bar, counted from the item's start as REAPER does
     /// (`Timeline::for_each_item_beat`).
@@ -663,6 +666,9 @@ pub struct RenderGraph {
     /// Which tracks render ahead of the playhead (anticipative FX) and where their output
     /// meets the tracks the callback renders; `None` when every track renders live.
     pub ahead: Option<Arc<AheadPlan>>,
+    /// Items streamed from disk read a page that is not in memory when they reach it (offline
+    /// renders) rather than play silence there (live playback, which must not wait).
+    pub stream_waits: bool,
 }
 
 /// Scratch space owned by the audio callback so rendering never allocates.
@@ -779,6 +785,7 @@ impl RenderGraph {
             clicks: Arc::new(ClickSounds::new(sample_rate)),
             metronome: MetronomeRouting::default(),
             ahead: None,
+            stream_waits: true,
         }
     }
 
@@ -865,7 +872,11 @@ impl RenderGraph {
                                             time = t;
                                             ItemAudio::Media(copy)
                                         }
-                                        None => ItemAudio::Media(base.audio.clone()),
+                                        None => match (base.audio(), base.stream()) {
+                                            (Some(a), _) => ItemAudio::Media(a.clone()),
+                                            (None, Some(s)) => ItemAudio::Stream(s.clone()),
+                                            (None, None) => return None,
+                                        },
                                     }
                                 }
                             }
@@ -874,6 +885,7 @@ impl RenderGraph {
                         let take_fx = take_slots.iter().any(FxSlot::active).then(|| {
                             let source_channels = match &audio {
                                 ItemAudio::Media(a) => a.channels.len(),
+                                ItemAudio::Stream(s) => s.channels(),
                                 _ => 2,
                             };
                             let channels = take.fx_channels().map_or(source_channels, |c| c as usize).max(2);
@@ -1128,6 +1140,7 @@ impl RenderGraph {
             clicks: Arc::new(ClickSounds::new(sample_rate)),
             metronome,
             ahead,
+            stream_waits: true,
         }
     }
 
@@ -1172,6 +1185,43 @@ impl RenderGraph {
         let take_fx =
             |t: &RenderTrack| t.items.iter().filter_map(|i| i.take_fx.as_ref()).map(|c| c.chain.latency).max();
         self.tracks.iter().map(|t| t.read_ahead + take_fx(t).unwrap_or(0)).max().unwrap_or(0)
+    }
+
+    /// Calls `f` with each file streamed from disk that rendering project frames `from..to`
+    /// reads, and the first and last of its frames read there (a frame or so wide).
+    pub fn stream_demand(&self, from: i64, to: i64, f: &mut dyn FnMut(&Arc<StreamedAudio>, usize, usize)) {
+        for track in &self.tracks {
+            for item in &track.items {
+                let ItemAudio::Stream(s) = &item.audio else { continue };
+                let lead = item.take_fx.as_ref().map_or(0, |c| c.chain.latency);
+                let a = (from + track.read_ahead).max(item.start);
+                let b = (to + track.read_ahead + lead).min(item.start + item.length);
+                let Some((sec_start, sec_len)) = item_section(item, s.frames()).filter(|_| a < b) else { continue };
+                let pos = |t: i64| item.source_offset + (t - item.start) as f64 * item.playrate;
+                let frame = |p: f64| {
+                    let p = p.clamp(0.0, sec_len - 1.0);
+                    (if item.reverse { sec_start + (sec_len - 1.0 - p).max(0.0) } else { sec_start + p }) as usize
+                };
+                let span = |p: f64, q: f64, f: &mut dyn FnMut(&Arc<StreamedAudio>, usize, usize)| {
+                    let (x, y) = (frame(p), frame(q));
+                    f(s, x.min(y), x.max(y) + 1);
+                };
+                let (p, q) = (pos(a), pos(b));
+                if !item.looped {
+                    span(p, q, f);
+                } else if q - p >= sec_len {
+                    span(0.0, sec_len, f);
+                } else {
+                    let (p, q) = (p.rem_euclid(sec_len), q.rem_euclid(sec_len));
+                    if p <= q {
+                        span(p, q, f);
+                    } else {
+                        span(p, sec_len, f);
+                        span(0.0, q, f);
+                    }
+                }
+            }
+        }
     }
 
     pub fn monitoring(&self) -> bool {
@@ -1669,6 +1719,18 @@ impl RenderGraph {
                         }
                     }
                 }
+                ItemAudio::Stream(s) => {
+                    let sr = self.sample_rate as f64;
+                    mix_stream(item, s, read, sr, self.stream_waits, tl, tr);
+                    if s.channels() > 2
+                        && item.channel_mode == ChannelMode::Normal
+                        && let Some(aux) = aux.as_deref_mut()
+                    {
+                        for (c, out) in aux.iter_mut().enumerate().take(s.channels() - 2) {
+                            mix_stream_channel(item, s, c + 2, read, sr, self.stream_waits, &mut out[..n]);
+                        }
+                    }
+                }
                 ItemAudio::Midi(notes) => notes.render(read, self.sample_rate, (item.gain_l, item.gain_r), tl, tr),
                 ItemAudio::Timecode(tc) if !tc.mtc => {
                     let from = read.max(item.start);
@@ -1930,13 +1992,27 @@ impl RenderGraph {
         let from = (item.start - read).clamp(lo as i64, hi as i64) as usize - lo;
         take_fx.run(m, read + lo as i64, &chain_input, |io, bufs| match io {
             ChainIo::Fill(at) => {
-                let ItemAudio::Media(audio) = &item.audio else { return };
                 let (l, rest) = bufs.split_at_mut(1);
-                mix_item(item, audio, at, sr, &mut l[0][..m], &mut rest[0][..m]);
-                let extra =
-                    if item.channel_mode == ChannelMode::Normal { audio.channels.len().saturating_sub(2) } else { 0 };
+                let channels = match &item.audio {
+                    ItemAudio::Media(audio) => {
+                        mix_item(item, audio, at, sr, &mut l[0][..m], &mut rest[0][..m]);
+                        audio.channels.len()
+                    }
+                    ItemAudio::Stream(s) => {
+                        mix_stream(item, s, at, sr, self.stream_waits, &mut l[0][..m], &mut rest[0][..m]);
+                        s.channels()
+                    }
+                    _ => return,
+                };
+                let extra = if item.channel_mode == ChannelMode::Normal { channels.saturating_sub(2) } else { 0 };
                 for (c, out) in rest.iter_mut().enumerate().skip(1).take(extra) {
-                    mix_item_channel(item, audio, c + 1, at, sr, &mut out[..m]);
+                    match &item.audio {
+                        ItemAudio::Media(audio) => mix_item_channel(item, audio, c + 1, at, sr, &mut out[..m]),
+                        ItemAudio::Stream(s) => {
+                            mix_stream_channel(item, s, c + 1, at, sr, self.stream_waits, &mut out[..m]);
+                        }
+                        _ => {}
+                    }
                 }
             }
             ChainIo::Drain => {
@@ -2748,7 +2824,8 @@ fn midi_notes(
 }
 
 /// Where an item's source plays from: the channels feeding its left and right, and the section
-/// of the source it reads, in source frames.
+/// of the source it reads, in source frames. The slices start at source frame `base` and reach
+/// up to frame `stop` (the whole source, or one page of a streamed file).
 struct ItemSource<'a> {
     left: Option<&'a [f32]>,
     right: Option<&'a [f32]>,
@@ -2756,6 +2833,47 @@ struct ItemSource<'a> {
     sec_start: f64,
     sec_len: f64,
     last: usize,
+    base: usize,
+    stop: usize,
+}
+
+/// The section of a source of `frames` frames an item plays: its start and length in source
+/// frames, `None` when it is empty.
+fn item_section(item: &RenderItem, frames: usize) -> Option<(f64, f64)> {
+    let src_frames = frames as f64;
+    if src_frames == 0.0 {
+        return None;
+    }
+    let sec_start = item.section_start.clamp(0.0, src_frames);
+    let available = src_frames - sec_start;
+    let sec_len = if item.section_len > 0.0 { item.section_len.min(available) } else { available };
+    (sec_len > 0.0).then_some((sec_start, sec_len))
+}
+
+/// The channels feeding an item's left and right, and whether they are mixed to mono.
+type Sides<'a> = (Option<&'a [f32]>, Option<&'a [f32]>, bool);
+
+fn item_sides(mode: ChannelMode, channels: &[Vec<f32>]) -> Option<Sides<'_>> {
+    // A mono file counts as two equal channels.
+    let channel = |c: usize| {
+        let mono = channels.len() == 1 && c == 1;
+        channels.get(if mono { 0 } else { c }).map(Vec::as_slice)
+    };
+    let sides = match mode {
+        ChannelMode::Normal => (channel(0), channel(1), false),
+        ChannelMode::ReverseStereo => (channel(1), channel(0), false),
+        ChannelMode::Downmix => (channel(0), channel(1), true),
+        ChannelMode::Mono(c) => (channel(c as usize), channel(c as usize), false),
+        ChannelMode::Stereo(c) => (channel(c as usize), channel(c as usize + 1), false),
+    };
+    (sides.0.is_some() || sides.1.is_some()).then_some(sides)
+}
+
+/// The frames of the block from `block_start` (`n` long) where `item` plays.
+fn item_frames(item: &RenderItem, block_start: i64, n: usize) -> Option<(i64, i64)> {
+    let from = block_start.max(item.start);
+    let to = (block_start + n as i64).min(item.start + item.length);
+    (from < to).then_some((from, to))
 }
 
 fn mix_item(
@@ -2766,44 +2884,156 @@ fn mix_item(
     out_l: &mut [f32],
     out_r: &mut [f32],
 ) {
-    let n = out_l.len() as i64;
-    let from = block_start.max(item.start);
-    let to = (block_start + n).min(item.start + item.length);
-    if from >= to {
-        return;
-    }
-    let src_frames = audio.frames() as f64;
-    if src_frames == 0.0 {
-        return;
-    }
-    let sec_start = item.section_start.clamp(0.0, src_frames);
-    let available = src_frames - sec_start;
-    let sec_len = if item.section_len > 0.0 { item.section_len.min(available) } else { available };
-    if sec_len <= 0.0 {
-        return;
-    }
-    // A mono file counts as two equal channels.
-    let channel = |c: usize| {
-        let mono = audio.channels.len() == 1 && c == 1;
-        audio.channels.get(if mono { 0 } else { c }).map(Vec::as_slice)
-    };
-    let (left, right, mix) = match item.channel_mode {
-        ChannelMode::Normal => (channel(0), channel(1), false),
-        ChannelMode::ReverseStereo => (channel(1), channel(0), false),
-        ChannelMode::Downmix => (channel(0), channel(1), true),
-        ChannelMode::Mono(c) => (channel(c as usize), channel(c as usize), false),
-        ChannelMode::Stereo(c) => (channel(c as usize), channel(c as usize + 1), false),
-    };
-    if left.is_none() && right.is_none() {
-        return;
-    }
-    let src = ItemSource { left, right, mix, sec_start, sec_len, last: audio.frames() - 1 };
+    let Some((from, to)) = item_frames(item, block_start, out_l.len()) else { return };
+    let Some((sec_start, sec_len)) = item_section(item, audio.frames()) else { return };
+    let Some((left, right, mix)) = item_sides(item.channel_mode, &audio.channels) else { return };
+    let last = audio.frames() - 1;
+    let src = ItemSource { left, right, mix, sec_start, sec_len, last, base: 0, stop: last };
+    mix_item_span(item, &src, block_start, sample_rate, from..to, out_l, out_r);
+}
+
+/// `mix_item` over `frames` of the block, which must only read the frames `src` holds.
+fn mix_item_span(
+    item: &RenderItem,
+    src: &ItemSource,
+    block_start: i64,
+    sample_rate: f64,
+    frames: std::ops::Range<i64>,
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+) {
+    let (from, to) = (frames.start, frames.end);
     let (a, b) = steady_span(item, from, to);
-    mix_item_frames::<true>(item, &src, block_start, sample_rate, from..a, out_l, out_r);
-    if !mix_item_direct(item, &src, block_start, sample_rate, a..b, out_l, out_r) {
-        mix_item_frames::<false>(item, &src, block_start, sample_rate, a..b, out_l, out_r);
+    mix_item_frames::<true>(item, src, block_start, sample_rate, from..a, out_l, out_r);
+    if !mix_item_direct(item, src, block_start, sample_rate, a..b, out_l, out_r) {
+        mix_item_frames::<false>(item, src, block_start, sample_rate, a..b, out_l, out_r);
     }
-    mix_item_frames::<true>(item, &src, block_start, sample_rate, b..to, out_l, out_r);
+    mix_item_frames::<true>(item, src, block_start, sample_rate, b..to, out_l, out_r);
+}
+
+/// The source frame `item` reads first at project frame `t`, placed as `mix_item_frames`
+/// places it; `None` where it reads nothing.
+#[inline]
+fn source_frame(item: &RenderItem, sec_start: f64, sec_len: f64, t: i64) -> Option<usize> {
+    let rel = t - item.start;
+    let mut pos = item.source_offset + rel as f64 * item.playrate;
+    if item.looped {
+        pos = pos.rem_euclid(sec_len);
+    }
+    if pos < 0.0 || pos >= sec_len {
+        return None;
+    }
+    let pos = if item.reverse { sec_start + (sec_len - 1.0 - pos).max(0.0) } else { sec_start + pos };
+    Some(pos as usize)
+}
+
+/// The first frame of `lo..hi` where `pred` holds, `hi` when none does; `pred` must hold from
+/// some frame on.
+fn first_frame(mut lo: i64, mut hi: i64, pred: impl Fn(i64) -> bool) -> i64 {
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if pred(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// Splits `from..to` into runs of frames that read from one page of a streamed source each,
+/// calling `f` with the page and the run; frames that read nothing are left out.
+fn for_each_page_run(
+    item: &RenderItem,
+    (sec_start, sec_len): (f64, f64),
+    from: i64,
+    to: i64,
+    mut f: impl FnMut(usize, std::ops::Range<i64>),
+) {
+    let page = |t: i64| source_frame(item, sec_start, sec_len, t).map(|i| i / PAGE);
+    if item.looped {
+        let mut t = from;
+        while t < to {
+            let Some(k) = page(t) else {
+                t += 1;
+                continue;
+            };
+            let mut e = t + 1;
+            while e < to && page(e) == Some(k) {
+                e += 1;
+            }
+            f(k, t..e);
+            t = e;
+        }
+        return;
+    }
+    // Unlooped, the position moves one way: the frames that read form one run, along which
+    // the pages follow in order.
+    let pos = |t: i64| item.source_offset + (t - item.start) as f64 * item.playrate;
+    let start = first_frame(from, to, |t| pos(t) >= 0.0);
+    let end = first_frame(start, to, |t| pos(t) >= sec_len);
+    let mut t = start;
+    while t < end {
+        let Some(k) = page(t) else { return };
+        let e = first_frame(t + 1, end, |e| page(e) != Some(k));
+        f(k, t..e);
+        t = e;
+    }
+}
+
+/// `mix_item` for a file streamed from disk. A page not in memory is read when `wait`, else
+/// its frames stay silent and count as an underrun.
+fn mix_stream(
+    item: &RenderItem,
+    s: &StreamedAudio,
+    block_start: i64,
+    sample_rate: f64,
+    wait: bool,
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+) {
+    let Some((from, to)) = item_frames(item, block_start, out_l.len()) else { return };
+    let Some(section) = item_section(item, s.frames()) else { return };
+    let last = s.frames() - 1;
+    for_each_page_run(item, section, from, to, |k, run| {
+        let guard = if wait { s.ensure(k) } else { s.page(k) };
+        let Some(page) = guard.as_deref().and_then(Option::as_deref) else {
+            s.underrun();
+            return;
+        };
+        let Some((left, right, mix)) = item_sides(item.channel_mode, &page.channels) else { return };
+        let base = k * PAGE;
+        let stop = base + page.channels[0].len() - 1;
+        let src = ItemSource { left, right, mix, sec_start: section.0, sec_len: section.1, last, base, stop };
+        mix_item_span(item, &src, block_start, sample_rate, run, out_l, out_r);
+    });
+}
+
+/// `mix_item_channel` for a file streamed from disk; see [`mix_stream`].
+fn mix_stream_channel(
+    item: &RenderItem,
+    s: &StreamedAudio,
+    channel: usize,
+    block_start: i64,
+    sample_rate: f64,
+    wait: bool,
+    out: &mut [f32],
+) {
+    if channel >= s.channels() {
+        return;
+    }
+    let Some((from, to)) = item_frames(item, block_start, out.len()) else { return };
+    let Some(section) = item_section(item, s.frames()) else { return };
+    let last = s.frames() - 1;
+    for_each_page_run(item, section, from, to, |k, run| {
+        let guard = if wait { s.ensure(k) } else { s.page(k) };
+        let Some(page) = guard.as_deref().and_then(Option::as_deref) else {
+            s.underrun();
+            return;
+        };
+        let samples = &page.channels[channel];
+        let base = k * PAGE;
+        let stop = base + samples.len() - 1;
+        let (sec_start, sec_len) = section;
+        let src = ItemSource { left: Some(samples), right: None, mix: false, sec_start, sec_len, last, base, stop };
+        mix_channel_span(item, &src, block_start, sample_rate, run, out);
+    });
 }
 
 /// The frames of `from..to` outside both fades, where `fade_gain` is exactly 1.
@@ -2843,7 +3073,8 @@ fn mix_item_frames<const FADE: bool>(
         let i = pos as usize;
         let frac = (pos - i as f64) as f32;
         let next = (i + 1).min(src.last);
-        let (mut sl, mut sr) = (read(src.left, i, next, frac), read(src.right, i, next, frac));
+        let (mut sl, mut sr) =
+            (read(src.left, i - src.base, next - src.base, frac), read(src.right, i - src.base, next - src.base, frac));
         if src.mix {
             let m = 0.5 * (sl + sr);
             (sl, sr) = (m, m);
@@ -2894,12 +3125,12 @@ fn mix_item_direct(
         let pos2 = sec_start + pos;
         let i = pos2 as usize;
         let mut m = 0;
-        if pos >= 0.0 && pos < sec_len && pos2 < LIMIT && i < src.last {
+        if pos >= 0.0 && pos < sec_len && pos2 < LIMIT && i < src.stop {
             let mut end = binade_end(pos).min(sec_len) - pos;
             if sec_start != 0.0 {
                 end = end.min(binade_end(pos2) - pos2);
             }
-            m = ((end.ceil() as i64).min(frames.end - t) as usize).min(src.last - i);
+            m = ((end.ceil() as i64).min(frames.end - t) as usize).min(src.stop - i);
             let k = (m.max(1) - 1) as f64;
             let pos_last = item.source_offset + (rel + k as i64) as f64;
             if !(pos_last == pos + k && pos_last < sec_len && sec_start + pos_last == pos2 + k) {
@@ -2914,8 +3145,9 @@ fn mix_item_direct(
         let o = (t - block_start) as usize;
         let frac = (pos2 - i as f64) as f32;
         let (out_l, out_r) = (&mut out_l[o..o + m], &mut out_r[o..o + m]);
-        mix_direct_run(out_l, &left[i..=i + m], &right[i..=i + m], frac, src.mix, item.gain_l, true);
-        mix_direct_run(out_r, &left[i..=i + m], &right[i..=i + m], frac, src.mix, item.gain_r, false);
+        let j = i - src.base;
+        mix_direct_run(out_l, &left[j..=j + m], &right[j..=j + m], frac, src.mix, item.gain_l, true);
+        mix_direct_run(out_r, &left[j..=j + m], &right[j..=j + m], frac, src.mix, item.gain_r, false);
         t += m as i64;
     }
     true
@@ -2949,21 +3181,28 @@ fn mix_item_channel(
     sample_rate: f64,
     out: &mut [f32],
 ) {
-    let Some(src) = audio.channels.get(channel) else { return };
-    let n = out.len() as i64;
-    let (from, to) = (block_start.max(item.start), (block_start + n).min(item.start + item.length));
-    let src_frames = audio.frames() as f64;
-    let sec_start = item.section_start.clamp(0.0, src_frames);
-    let available = src_frames - sec_start;
-    let sec_len = if item.section_len > 0.0 { item.section_len.min(available) } else { available };
-    if from >= to || sec_len <= 0.0 {
-        return;
-    }
-    let src = ItemSource { left: Some(src), right: None, mix: false, sec_start, sec_len, last: audio.frames() - 1 };
+    let Some(samples) = audio.channels.get(channel) else { return };
+    let Some((from, to)) = item_frames(item, block_start, out.len()) else { return };
+    let Some((sec_start, sec_len)) = item_section(item, audio.frames()) else { return };
+    let last = audio.frames() - 1;
+    let src =
+        ItemSource { left: Some(samples), right: None, mix: false, sec_start, sec_len, last, base: 0, stop: last };
+    mix_channel_span(item, &src, block_start, sample_rate, from..to, out);
+}
+
+fn mix_channel_span(
+    item: &RenderItem,
+    src: &ItemSource,
+    block_start: i64,
+    sample_rate: f64,
+    frames: std::ops::Range<i64>,
+    out: &mut [f32],
+) {
+    let (from, to) = (frames.start, frames.end);
     let (a, b) = steady_span(item, from, to);
-    mix_channel_frames::<true>(item, &src, block_start, sample_rate, from..a, out);
-    mix_channel_frames::<false>(item, &src, block_start, sample_rate, a..b, out);
-    mix_channel_frames::<true>(item, &src, block_start, sample_rate, b..to, out);
+    mix_channel_frames::<true>(item, src, block_start, sample_rate, from..a, out);
+    mix_channel_frames::<false>(item, src, block_start, sample_rate, a..b, out);
+    mix_channel_frames::<true>(item, src, block_start, sample_rate, b..to, out);
 }
 
 #[inline(always)]
@@ -2989,6 +3228,7 @@ fn mix_channel_frames<const FADE: bool>(
         let i = pos as usize;
         let frac = (pos - i as f64) as f32;
         let next = (i + 1).min(src.last);
+        let (i, next) = (i - src.base, next - src.base);
         let s = samples[i] + (samples[next] - samples[i]) * frac;
         let g = match &item.automation {
             Some(auto) => auto.gains_at(rel as f64 / sample_rate).0,
@@ -3018,7 +3258,7 @@ fn fade_gain(rel: i64, length: i64, fade_in: &(i64, Fade), fade_out: &(i64, Fade
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use scythe_core::{Item, Send, Take};
 
@@ -3640,5 +3880,154 @@ mod tests {
         let (p, ..) = source_and_bus(SendMode::PostFader);
         let g = graph_with(&p, stereo());
         assert!(g.hw_bus.is_none() && g.device_channels == 2);
+    }
+
+    /// A file of `frames` frames whose every sample differs, so a frame read from the wrong
+    /// place shows.
+    pub(crate) fn write_varied_wav(path: &std::path::Path, rate: u32, channels: u16, frames: usize, bits: u16) {
+        let float = bits == 32;
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: rate,
+            bits_per_sample: bits,
+            sample_format: if float { hound::SampleFormat::Float } else { hound::SampleFormat::Int },
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..frames {
+            for c in 0..channels as usize {
+                let v = ((i as f64 * (0.0123 + c as f64 * 0.0071)).sin() * 0.6
+                    + ((i * 7919 + c * 104_729) % 1000) as f64 / 5000.0) as f32;
+                if float {
+                    w.write_sample(v).unwrap();
+                } else {
+                    w.write_sample((v * ((1 << (bits - 1)) - 1) as f32) as i32).unwrap();
+                }
+            }
+        }
+        w.finalize().unwrap();
+    }
+
+    /// Items over several pages of two files: plain with fades, at another rate, reversed in a
+    /// section, looped across a page boundary, more than two channels, one channel, and with
+    /// take effects. At 8 kHz, as the files.
+    pub(crate) fn streaming_project(dir: &std::path::Path) -> Project {
+        use scythe_core::model::Section;
+        let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
+        write_varied_wav(&a, 8000, 2, 150_000, 32);
+        write_varied_wav(&b, 8000, 3, 100_000, 24);
+        let mut p = Project { tempo: scythe_core::TempoMap::constant(120.0, 4, 4), ..Project::default() };
+        let mut add = |item: Item, channels: Option<u32>| {
+            let t = p.add_track("t");
+            let track = p.track_mut(t).unwrap();
+            if let Some(c) = channels {
+                track.channels = c;
+            }
+            track.items.push(item);
+        };
+        let mut plain = Item::new(0.0, 15.0, Take::from_file(a.clone()));
+        plain.fade_in.length = 0.3;
+        plain.fade_out.length = 0.7;
+        add(plain, None);
+        let mut fast = Item::new(1.0, 10.0, Take::from_file(a.clone()));
+        fast.takes[0].playrate = 1.37;
+        fast.takes[0].source_offset = 1.3;
+        add(fast, None);
+        let section = |file: &std::path::Path, start: f64, length: f64, reverse: bool| {
+            Source::Section(Section {
+                inner: Box::new(Source::File(file.to_owned())),
+                start,
+                length,
+                reverse,
+                raw: Default::default(),
+            })
+        };
+        let mut reversed = Item::new(2.5, 9.0, Take::from_file(a.clone()));
+        reversed.takes[0].source = section(&a, 2.0, 9.0, true);
+        add(reversed, None);
+        let mut looped = Item::new(0.5, 16.0, Take::from_file(a.clone()));
+        looped.takes[0].source = section(&a, 3.9, 5.1, false);
+        looped.takes[0].source_offset = 0.4;
+        looped.looped = true;
+        add(looped, None);
+        add(Item::new(0.2, 12.0, Take::from_file(b.clone())), Some(4));
+        let mut mono = Item::new(3.0, 8.0, Take::from_file(b.clone()));
+        mono.takes[0].channel_mode = scythe_core::model::ChannelMode::Mono(2);
+        add(mono, None);
+        let mut fx = Item::new(4.0, 6.0, Take::from_file(a.clone()));
+        fx.takes[0].set_fx(&[crate::builtin::Builtin::Eq.slot()]);
+        add(fx, None);
+        p
+    }
+
+    fn render_all(g: &RenderGraph, frames: usize, block: usize) -> Vec<f32> {
+        let mut scratch = RenderScratch::new(g.tracks.len() + 8);
+        let (mut l, mut r) = (vec![0.0; block], vec![0.0; block]);
+        let mut out = Vec::new();
+        for start in (0..frames).step_by(block) {
+            g.render(start as i64, &mut l, &mut r, &mut scratch);
+            out.extend(l.iter().zip(&r).flat_map(|(a, b)| [*a, *b]));
+        }
+        out
+    }
+
+    fn streaming_pool(p: &Project, min_bytes: u64) -> MediaPool {
+        let pool = MediaPool::default();
+        pool.set_stream_min_bytes(min_bytes);
+        for f in p.tracks.iter().flat_map(|t| &t.items).filter_map(|i| i.take()?.source.file().cloned()) {
+            pool.load(&f, 8000).unwrap();
+        }
+        pool
+    }
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("scythe-stream-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn streamed_items_render_as_decoded_ones() {
+        let dir = test_dir("render");
+        let p = streaming_project(&dir);
+        let memory = streaming_pool(&p, 0);
+        let streamed = streaming_pool(&p, 1);
+        let build = |pool: &MediaPool| {
+            RenderGraph::build(&p, pool, &mut MeterRegistry::default(), &mut FxRegistry::new(8000), 8000)
+        };
+        let (gm, gs) = (build(&memory), build(&streamed));
+        let streams =
+            gs.tracks.iter().flat_map(|t| &t.items).filter(|i| matches!(i.audio, ItemAudio::Stream(_))).count();
+        assert_eq!(streams, 7);
+        for block in [512, 333] {
+            let (a, b) = (render_all(&gm, 17 * 8000, block), render_all(&gs, 17 * 8000, block));
+            assert!(a.iter().any(|s| s.abs() > 0.1));
+            assert!(a == b, "block {block}: first difference at {:?}", a.iter().zip(&b).position(|(x, y)| x != y));
+        }
+        assert_eq!(streamed.streams().underruns(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_page_not_read_in_time_leaves_only_its_item_silent() {
+        let dir = test_dir("underrun");
+        let mut p = streaming_project(&dir);
+        p.tracks.truncate(1);
+        let tone = dir.join("tone.wav");
+        write_varied_wav(&tone, 8000, 1, 20_000, 32);
+        let t = p.add_track("small");
+        p.track_mut(t).unwrap().items.push(Item::new(0.0, 2.0, Take::from_file(tone)));
+        // The small file stays in memory, the long one streams.
+        let pool = streaming_pool(&p, 200_000);
+        let mut g = RenderGraph::build(&p, &pool, &mut MeterRegistry::default(), &mut FxRegistry::new(8000), 8000);
+        g.stream_waits = false;
+        let mut only_small = p.clone();
+        only_small.tracks[0].items.clear();
+        let small =
+            RenderGraph::build(&only_small, &pool, &mut MeterRegistry::default(), &mut FxRegistry::new(8000), 8000);
+        let (live, expected) = (render_all(&g, 16_000, 512), render_all(&small, 16_000, 512));
+        assert!(expected.iter().any(|s| s.abs() > 0.1));
+        assert!(live == expected);
+        assert!(pool.streams().underruns() >= 16_000 / 512, "{}", pool.streams().underruns());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

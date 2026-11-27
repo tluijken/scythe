@@ -269,6 +269,8 @@ impl Session {
             device_error: None,
             opener: audio::open_engine,
         };
+        // Long files play from disk rather than all being decoded into memory when a set opens.
+        session.engine.pool().set_streaming(true);
         match session.engine.info().fallback_reason.clone() {
             Some(reason) if scythe_engine::devices::is_busy(&reason) => {
                 let request = session.engine.devices().clone();
