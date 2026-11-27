@@ -608,16 +608,33 @@ pub struct Media {
     /// Only the parts a render reads were decoded: the rest is silent, and the audio may end
     /// before the file does.
     pub partial: bool,
+    /// The spans (seconds) decoded when `partial`.
+    spans: Vec<(f64, f64)>,
     peaks: std::sync::OnceLock<Peaks>,
+    peaks_started: std::sync::atomic::AtomicBool,
 }
 
 impl Media {
     pub fn new(path: PathBuf, source_rate: u32, audio: Arc<AudioData>) -> Self {
-        Self { path, source_rate, audio, partial: false, peaks: std::sync::OnceLock::new() }
+        Self {
+            path,
+            source_rate,
+            audio,
+            partial: false,
+            spans: Vec::new(),
+            peaks: std::sync::OnceLock::new(),
+            peaks_started: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     pub fn duration(&self) -> f64 {
         self.audio.duration()
+    }
+
+    /// Whether every one of `spans` (seconds) was decoded.
+    fn holds(&self, spans: &[(f64, f64)]) -> bool {
+        !self.partial
+            || spans.iter().filter(|(a, b)| b > a).all(|&(a, b)| self.spans.iter().any(|&(c, d)| c <= a && b <= d))
     }
 
     /// The waveform, computed on first use (slow for a long file; the loaders compute it on
@@ -687,9 +704,22 @@ pub struct MediaPool {
     disk: Option<crate::media_cache::DiskCache>,
     /// Waveforms are computed on the media threads as files load, for a window drawing them.
     background_peaks: bool,
+    /// Called when a waveform computed on the media threads is ready, for a window to draw it.
+    peaks_waker: Mutex<Option<PeaksWaker>>,
     /// The project time partly decoded files were read for (`load_for_render`); `None` while
     /// every file is whole.
     window: Mutex<Option<Vec<(f64, f64)>>>,
+}
+
+/// What [`MediaPool::set_peaks_waker`] calls.
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+struct PeaksWaker(Wake);
+
+impl std::fmt::Debug for PeaksWaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PeaksWaker")
+    }
 }
 
 type ProcessedKey = (PathBuf, (u64, u64, u64, i32));
@@ -720,6 +750,35 @@ impl MediaPool {
     pub fn with_background_peaks(mut self) -> Self {
         self.background_peaks = true;
         self
+    }
+
+    /// Calls `wake` each time a waveform computed on the media threads is ready.
+    pub fn set_peaks_waker(&self, wake: Wake) {
+        *self.peaks_waker.lock().unwrap() = Some(PeaksWaker(wake));
+    }
+
+    /// The waveform of `media` once computed; until then it is computed on the media threads
+    /// (once), and the waker called when it is ready.
+    pub fn peaks_of<'m>(&self, media: &'m Arc<Media>) -> Option<&'m Peaks> {
+        let ready = media.peaks_ready();
+        if ready.is_none() {
+            self.compute_peaks(media);
+        }
+        ready
+    }
+
+    fn compute_peaks(&self, media: &Arc<Media>) {
+        if media.peaks_started.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let media = media.clone();
+        let wake = self.peaks_waker.lock().unwrap().as_ref().map(|w| w.0.clone());
+        media_threads().spawn(move || {
+            media.peaks();
+            if let Some(wake) = wake {
+                wake();
+            }
+        });
     }
 
     pub fn resample_mode(&self) -> ResampleMode {
@@ -842,10 +901,7 @@ impl MediaPool {
         if self.background_peaks
             && let Ok(m) = &result
         {
-            let m = m.clone();
-            media_threads().spawn(move || {
-                m.peaks();
-            });
+            self.compute_peaks(m);
         }
         result
     }
@@ -870,7 +926,7 @@ impl MediaPool {
     ) -> Result<Arc<Media>, MediaError> {
         /// Source frames decoded around each span: more than any resampler reads around a frame.
         const PAD: usize = 1024;
-        if let Some(m) = self.ready(path) {
+        if let Some(m) = self.ready(path).filter(|m| m.holds(spans)) {
             return Ok(m);
         }
         let whole = || self.load(path, engine_rate);
@@ -895,6 +951,9 @@ impl MediaPool {
         };
         let mut media = Media::new(path.to_owned(), raw.sample_rate, Arc::new(audio));
         media.partial = !complete;
+        if media.partial {
+            media.spans = spans.to_vec();
+        }
         let result = Ok(Arc::new(media));
         self.store(path, stamp, &result);
         result
@@ -1289,6 +1348,49 @@ mod tests {
         assert!(!elsewhere.covers(range.start, range.end));
         assert_eq!(render(&elsewhere, range), render(&whole, range));
         assert!(elsewhere.covers(range.start, range.end));
+        let again = MediaPool::with_resample(ResampleMode::default());
+        for range in [TimeRange::new(0.0, 3.0), TimeRange::new(12.0, 14.0), TimeRange::new(0.0, 3.0)] {
+            assert!(again.load_for_render(&p, 48_000, Some(&[range])).is_empty());
+            assert_eq!(render(&again, range), render(&whole, range), "loaded for another range first: {range:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A waveform computed on the media threads wakes the window to draw it.
+    #[test]
+    fn a_waveform_computed_in_the_background_wakes_the_window() {
+        let dir = scratch("peaks-wake");
+        let path = dir.join("take.wav");
+        write_wav(&path, 48_000, &[noise(48_000, 9)]);
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pool = MediaPool::default().with_background_peaks();
+        let count = woken.clone();
+        pool.set_peaks_waker(Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let media = pool.load(&path, 48_000).unwrap();
+        let started = std::time::Instant::now();
+        while woken.load(std::sync::atomic::Ordering::SeqCst) == 0 && started.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(woken.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(media.peaks_ready().is_some());
+        assert!(pool.peaks_of(&media).is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A span reaching far past the file's end (a short file looped over a long item) holds
+    /// no more than the file.
+    #[test]
+    fn a_span_past_the_end_allocates_only_the_file() {
+        let dir = scratch("overlong");
+        let path = dir.join("short.wav");
+        write_wav(&path, 8_000, &[noise(8_000, 8)]);
+        let parts = scythe_decode::decode_spans(&path, &[(0.0, 3600.0)], 1024).unwrap();
+        assert!(parts.to_end);
+        assert_eq!(parts.audio.channels[0].len(), 8_000);
+        assert!(parts.audio.channels[0].capacity() < 16_000, "{}", parts.audio.channels[0].capacity());
+        assert_eq!(parts.audio.channels[0], decode_file(&path).unwrap().channels[0]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

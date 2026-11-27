@@ -84,7 +84,7 @@ const MAX_PEAK_COLUMNS: usize = 8192;
 #[serde(rename_all = "snake_case")]
 pub enum PeaksState {
     Ready,
-    /// The file is still being read; ask again a moment later.
+    /// The file is still being read, or its waveform computed; ask again a moment later.
     Loading,
     /// The file is missing or could not be read.
     Offline,
@@ -135,6 +135,10 @@ fn peaks(session: &Session, item: u64, from: Option<f64>, to: Option<f64>, width
     let Some(take) = it.take() else { return Ok(json(answer)) };
     answer.state = match session.media(take) {
         Some(MediaState::Ready(media)) => {
+            let Some(peaks) = session.engine.pool().peaks_of(&media) else {
+                answer.state = PeaksState::Loading;
+                return Ok(json(answer));
+            };
             let sr = media.audio.sample_rate as f64;
             let media_len = media.audio.frames() as f64 / sr;
             let gain = (it.volume * take.volume) as f32;
@@ -146,7 +150,7 @@ fn peaks(session: &Session, item: u64, from: Option<f64>, to: Option<f64>, width
                 let (lo, hi) = match span {
                     (Some(s0), Some(s1)) => {
                         let (f0, f1) = (s0.min(s1) * sr, s0.max(s1) * sr);
-                        media.peaks().range(f0, f1.max(f0 + 1.0))
+                        peaks.range(f0, f1.max(f0 + 1.0))
                     }
                     _ => (0.0, 0.0),
                 };

@@ -75,7 +75,8 @@ pub fn run(options: Options) -> Result<(), String> {
     scythe_engine::plugin_scan::Catalog::global().snapshot();
     let pool = Arc::new(
         MediaPool::with_resample(ResampleMode::PLAYBACK)
-            .with_disk_cache(scythe_engine::media_cache::DiskCache::for_user()),
+            .with_disk_cache(scythe_engine::media_cache::DiskCache::for_user())
+            .with_background_peaks(),
     );
     let mut notice = None;
     let engine = if options.null_audio {

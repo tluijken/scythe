@@ -120,7 +120,7 @@ pub fn decode_spans(path: &Path, spans: &[(f64, f64)], pad: usize) -> Result<Spa
     }
     let len = read.last().map_or(0, |r| r.end);
     for c in &mut channels {
-        c.truncate(len);
+        c.resize(len, 0.0);
     }
     let audio = stream.finish(channels, false)?;
     Ok(Spans { audio, read, to_end })
@@ -136,6 +136,8 @@ struct Stream {
     mpeg: bool,
     /// An uncompressed codec whose packets are stamped in frames, which seeks exactly.
     pcm: bool,
+    /// The frames the container says the track holds.
+    frames: Option<usize>,
     planes: Vec<Vec<f32>>,
 }
 
@@ -183,7 +185,8 @@ impl Stream {
             track.time_base.is_some_and(|tb| tb.numer.get() == 1 && tb.denom.get() == r) && track.num_frames.is_some()
         });
         let pcm = in_frames && (CODEC_ID_PCM_S32LE..=CODEC_ID_PCM_F64BE_PLANAR).contains(&params.codec);
-        Ok(Self { format, decoder, track_id, rate, mpeg, pcm, planes: Vec::new() })
+        let frames = track.num_frames.map(|n| n as usize);
+        Ok(Self { format, decoder, track_id, rate, mpeg, pcm, frames, planes: Vec::new() })
     }
 
     fn seekable(&self) -> bool {
@@ -235,8 +238,9 @@ impl Stream {
         }
     }
 
-    /// Seeks to `span` and places its frames at their position in `channels`, which grow to
-    /// `len` frames. Answers where the file's samples stopped (`span.end`, or earlier where the
+    /// Seeks to `span` and places its frames at their position in `channels`, which start at
+    /// `len` frames, or the file's length when shorter (a looped item's span can reach far past
+    /// it), and grow as far as frames are read. Answers where the file's samples stopped (`span.end`, or earlier where the
     /// stream ended), `None` when the span starts past the end.
     fn read_span(
         &mut self,
@@ -263,11 +267,15 @@ impl Stream {
             }
             let Some(frames) = self.decode_packet(&packet)? else { continue };
             if channels.len() < self.planes.len() {
-                channels.resize_with(self.planes.len(), || vec![0.0; len]);
+                let size = channels.first().map_or(len.min(self.frames.unwrap_or(len)), Vec::len);
+                channels.resize_with(self.planes.len(), || vec![0.0; size]);
             }
             let (from, to) = (at.max(span.start), (at + frames).min(span.end));
             for (dst, src) in channels.iter_mut().zip(&self.planes) {
                 if from < to && to <= src.len() + at {
+                    if dst.len() < to {
+                        dst.resize(to, 0.0);
+                    }
                     dst[from..to].copy_from_slice(&src[from - at..to - at]);
                 }
             }

@@ -278,6 +278,7 @@ impl Session {
     }
 
     pub fn set_waker(&mut self, waker: Waker) {
+        self.engine.pool().set_peaks_waker(waker.clone());
         self.waker = waker;
     }
 

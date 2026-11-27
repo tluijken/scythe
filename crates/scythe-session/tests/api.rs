@@ -684,7 +684,12 @@ fn item_peaks_follow_the_audio() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let item = s.project.tracks[0].items[0].id.0;
-    let peaks = ok(&mut s, json!({"cmd": "item.peaks", "item": item, "width": 8}));
+    let mut peaks = ok(&mut s, json!({"cmd": "item.peaks", "item": item, "width": 8}));
+    assert_eq!(peaks["state"], "loading", "the waveform is computed off the session's thread");
+    while peaks["state"] == "loading" && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+        peaks = ok(&mut s, json!({"cmd": "item.peaks", "item": item, "width": 8}));
+    }
     assert_eq!(peaks["state"], "ready");
     let max: Vec<f64> = peaks["max"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
     assert_eq!(max.len(), 8);
