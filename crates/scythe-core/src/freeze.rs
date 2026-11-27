@@ -39,7 +39,7 @@ pub fn freeze(track: &mut Track, file: &str, range: TimeRange) {
     if let Some(t) = item.takes.first_mut() {
         t.name = format!("Freeze {}", levels(track));
     }
-    track.items = vec![item];
+    track.items = vec![item].into();
 }
 
 /// Restores the last freeze level: its effects and items replace the freeze render. Returns

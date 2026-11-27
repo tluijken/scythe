@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::envelope::{Envelope, EnvelopeKind};
@@ -131,7 +132,7 @@ pub enum Source {
     /// A sub-range of another source, optionally played backwards (RPP `<SOURCE SECTION`).
     Section(Section),
     /// A source type that is not decoded yet (MIDI, video…), kept verbatim.
-    Raw(Chunk),
+    Raw(Arc<Chunk>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -407,6 +408,70 @@ pub struct Item {
     pub active_take: usize,
     pub lines: LineMemo,
     pub extra: Vec<Node>,
+}
+
+/// A track's items, shared by copies of the track until one of them changes them: a copy of
+/// the track (a window frame, an undo step) costs no copy of its items.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Items(Arc<Vec<Item>>);
+
+impl std::ops::Deref for Items {
+    type Target = Vec<Item>;
+
+    fn deref(&self) -> &Vec<Item> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Items {
+    fn deref_mut(&mut self) -> &mut Vec<Item> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<Item>> for Items {
+    fn from(items: Vec<Item>) -> Self {
+        Self(Arc::new(items))
+    }
+}
+
+impl From<Items> for Vec<Item> {
+    fn from(items: Items) -> Self {
+        Arc::unwrap_or_clone(items.0)
+    }
+}
+
+impl FromIterator<Item> for Items {
+    fn from_iter<I: IntoIterator<Item = Item>>(iter: I) -> Self {
+        Self(Arc::new(iter.into_iter().collect()))
+    }
+}
+
+impl IntoIterator for Items {
+    type Item = Item;
+    type IntoIter = std::vec::IntoIter<Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Vec::from(self).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Items {
+    type Item = &'a Item;
+    type IntoIter = std::slice::Iter<'a, Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Items {
+    type Item = &'a mut Item;
+    type IntoIter = std::slice::IterMut<'a, Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
 }
 
 impl Item {
@@ -953,7 +1018,7 @@ pub struct Track {
     pub comp_areas: Vec<CompArea>,
     /// The timebase of the track's items (`BEAT`); `None` takes the project's.
     pub timebase: Option<Timebase>,
-    pub items: Vec<Item>,
+    pub items: Items,
     pub fx: Vec<FxSlot>,
     /// FX-chain level lines (window state and such) that precede the first plugin.
     pub fx_chain_prelude: Vec<Node>,
@@ -1091,7 +1156,7 @@ impl Track {
             lane_rec: None,
             comp_areas: Vec::new(),
             timebase: None,
-            items: Vec::new(),
+            items: Default::default(),
             fx: Vec::new(),
             fx_chain_prelude: Vec::new(),
             sends: Vec::new(),

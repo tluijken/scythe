@@ -705,7 +705,7 @@ pub fn place_midi_recording(
     let source =
         MidiSource { ticks_per_qn: RECORD_PPQ, events: out, long: Vec::new(), length_ticks: length, cc_interp: 32 };
     let mut take = Take::from_file(PathBuf::new());
-    take.source = Source::Raw(source.to_chunk());
+    take.source = Source::Raw(source.to_chunk().into());
     Some(Item::new(from, to - from, take))
 }
 
@@ -856,7 +856,7 @@ pub fn merge_midi_recording(
     let new_end = item.end().max(target.end());
     target.length = new_end - target.position;
     if let Some(take) = target.takes.get_mut(target.active_take) {
-        take.source = Source::Raw(src.write_chunk(&chunk));
+        take.source = Source::Raw(src.write_chunk(&chunk).into());
     }
     target.id
 }

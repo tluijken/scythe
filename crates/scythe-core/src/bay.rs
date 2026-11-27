@@ -72,7 +72,7 @@ fn set_take_file(take: &mut Take, file: &Path) {
             Source::File(p) => *p = file.to_owned(),
             Source::Section(s) => set(&mut s.inner, file),
             Source::Raw(chunk) => {
-                for node in &mut chunk.children {
+                for node in &mut std::sync::Arc::make_mut(chunk).children {
                     if let crate::rpp::Node::Line(l) = node
                         && crate::rpp::line_key(l) == "FILE"
                     {

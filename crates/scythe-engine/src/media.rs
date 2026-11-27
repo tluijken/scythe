@@ -1327,7 +1327,7 @@ mod tests {
         looped.looped = true;
         let far = Item::new(40.0, 4.0, Take::from_file(c));
         let straight = Item::new(6.5, 3.0, Take::from_file(a));
-        p.track_mut(t).unwrap().items = vec![offset, looped, far, straight];
+        p.track_mut(t).unwrap().items = vec![offset, looped, far, straight].into();
         let render = |pool: &MediaPool, range: TimeRange| {
             let mut out = Vec::new();
             crate::bounce::render_blocks(&p, pool, range, 48_000, |l, r| out.extend(l.iter().chain(r)), |_| {})

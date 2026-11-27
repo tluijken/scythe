@@ -355,7 +355,8 @@ mod tests {
     fn swipes_match_reaper() {
         let mut t = Track::new("comp");
         t.fixed_lanes = true;
-        t.items = vec![item(0, 3, 1.0, 8.0, "b.wav"), item(1, 3, 0.5, 8.0, "c.wav"), item(2, 3, 1.0, 4.0, "a.wav")];
+        t.items =
+            vec![item(0, 3, 1.0, 8.0, "b.wav"), item(1, 3, 0.5, 8.0, "c.wav"), item(2, 3, 1.0, 4.0, "a.wav")].into();
         t.lane_names = vec!["1".into(), "2".into(), "3".into()];
         assert_eq!(t.create_comp_lane(), 0);
         assert_eq!(t.lane_names, ["C1", "1", "2", "3"]);
@@ -404,7 +405,7 @@ mod tests {
     #[test]
     fn lanes_grow_and_shift() {
         let mut t = Track::new("l");
-        t.items = vec![Item::new(0.0, 1.0, Take::from_file("a.wav".into()))];
+        t.items = vec![Item::new(0.0, 1.0, Take::from_file("a.wav".into()))].into();
         assert_eq!(t.lane_count(), 1);
         assert_eq!(t.add_lane(), 1);
         assert!(t.fixed_lanes);

@@ -87,7 +87,7 @@ mod tests {
     fn project(items: Vec<Item>) -> Project {
         let mut p = Project::default();
         let id = p.add_track("t");
-        p.track_mut(id).unwrap().items = items;
+        p.track_mut(id).unwrap().items = items.into();
         p
     }
 

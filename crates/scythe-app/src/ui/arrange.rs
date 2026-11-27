@@ -693,12 +693,7 @@ fn track_rows(app: &mut ScytheApp, ui: &mut Ui, rows: Rect, axis: TimeAxis, clip
         if layout.heights[i] <= 0.0 || row.bottom() < rows.top() || row.top() > rows.bottom() {
             continue;
         }
-        // Fixed lanes count themselves from the items; other rows draw their items by id.
-        let track = if app.project.tracks[i].fixed_lanes {
-            app.project.tracks[i].clone()
-        } else {
-            app.track_settings(app.project.tracks[i].id).expect("the row's track")
-        };
+        let track = app.project.tracks[i].clone();
         let row_h = if shows[i] == RowShow::Small { layout.heights[i] } else { track_height(app, &track) };
         let selected = app.is_track_selected(track.id);
         let audible = routing.heard(i);

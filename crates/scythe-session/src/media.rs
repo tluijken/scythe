@@ -233,7 +233,7 @@ impl Session {
         let timeline = self.project.tempo.timeline();
         let end = timeline.time_at_qn(timeline.qn_at(position) + source.length_qn());
         let mut take = Take::from_file(path.to_owned());
-        take.source = Source::Raw(source.to_chunk());
+        take.source = Source::Raw(source.to_chunk().into());
         Ok(Item::new(position, (end - position).max(MIN_ITEM_LENGTH), take))
     }
 

@@ -204,7 +204,7 @@ pub(super) fn call(s: &mut State, name: &str, a: &Args) -> Option<Ret> {
             };
             let take = Take {
                 name: String::new(),
-                source: Source::Raw(midi.to_chunk()),
+                source: Source::Raw(midi.to_chunk().into()),
                 ..Take::from_file(Default::default())
             };
             let it = Item::new(start, end - start, take);
@@ -500,7 +500,7 @@ fn takes(s: &mut State, name: &str, a: &Args) -> Option<Ret> {
 /// A MIDI take's source and the chunk it came from.
 fn midi_of(p: &mut Project, take: Option<(ItemId, usize)>) -> Option<(MidiSource, Chunk)> {
     let Source::Raw(c) = &take_mut(p, take)?.source else { return None };
-    Some((MidiSource::parse(c)?, c.clone()))
+    Some((MidiSource::parse(c)?, Chunk::clone(c)))
 }
 
 /// Stores the events in time order: the RPP format has no other, so `noSort` changes nothing.
@@ -508,7 +508,7 @@ fn store_midi(s: &mut State, take: Option<(ItemId, usize)>, src: &MidiSource, ch
     let mut src = src.clone();
     sort_midi(&mut src);
     if let Some(t) = take_mut(&mut s.project, take) {
-        t.source = Source::Raw(src.write_chunk(chunk));
+        t.source = Source::Raw(src.write_chunk(chunk).into());
         s.changed = true;
     }
 }

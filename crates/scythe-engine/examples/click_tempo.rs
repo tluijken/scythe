@@ -187,7 +187,7 @@ fn main() {
         let tail = if run.len() > 1 { (last - run[run.len() - 2].t) * 0.75 } else { 0.3 };
         let mut take = template.clone();
         take.name = "Click source".into();
-        take.source = Source::Raw(click_source());
+        take.source = Source::Raw(click_source().into());
         take.source_offset = 0.0;
         take.playrate = 1.0;
         take.stretch_markers.clear();

@@ -448,7 +448,7 @@ impl crate::Project {
         let Some(take) = it.takes.get_mut(active) else { return false };
         match &mut take.source {
             crate::Source::Raw(c) if c.args().first().map(String::as_str) == Some("MIDI") => {
-                f(c);
+                f(std::sync::Arc::make_mut(c));
                 true
             }
             _ => false,
@@ -525,7 +525,7 @@ mod tests {
             .unwrap();
         let m = MidiSource::parse(&c).unwrap();
         let mut take = crate::Take::from_file("x.mid".into());
-        take.source = crate::Source::Raw(c);
+        take.source = crate::Source::Raw(c.into());
         let mut item = crate::Item::new(1.0, 2.0, take.clone());
         item.looped = true;
         // 120 bpm: a quarter note lasts half a second, the source is 2 qn (1 s) long.

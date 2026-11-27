@@ -120,7 +120,7 @@ pub struct ViewState {
 /// tempo map it was laid out from, compared rather than hashed as every frame draws it.
 struct MidiLayout {
     placement: (u64, u64, u64, u64, bool),
-    chunk: scythe_core::rpp::Chunk,
+    chunk: Arc<scythe_core::rpp::Chunk>,
     tempo: TempoMap,
     notes: Arc<Vec<TimedNote>>,
 }
@@ -140,7 +140,7 @@ fn midi_layout(cache: &mut HashMap<ItemId, MidiLayout>, tempo: &TempoMap, item: 
     if let Some(c) = cache.get(&item.id)
         && c.placement == placement
         && c.tempo == *tempo
-        && c.chunk == *chunk
+        && (Arc::ptr_eq(&c.chunk, chunk) || c.chunk == *chunk)
     {
         return Some(c.notes.clone());
     }
@@ -409,14 +409,10 @@ impl ScytheApp {
         self.follow_session();
     }
 
-    /// A copy of a track without its items, for panels that show its settings every frame:
-    /// copying a track with many MIDI items takes milliseconds.
-    pub fn track_settings(&mut self, id: TrackId) -> Option<scythe_core::Track> {
-        let track = self.project.track_mut(id)?;
-        let items = std::mem::take(&mut track.items);
-        let copy = track.clone();
-        track.items = items;
-        Some(copy)
+    /// A copy of a track, for panels that show its settings every frame; it shares the track's
+    /// items rather than copying them.
+    pub fn track_settings(&self, id: TrackId) -> Option<scythe_core::Track> {
+        self.project.track(id).cloned()
     }
 
     /// Notes of the MIDI item with `id` placed on the timeline, cached until the item or tempo
@@ -427,26 +423,10 @@ impl ScytheApp {
         midi_layout(&mut self.midi_cache, &project.tempo, item)
     }
 
-    /// A copy of an item to draw it from, without the data of its takes' inline sources (MIDI
-    /// events), which nothing drawn over an item reads; copying those every frame took most
-    /// of a MIDI project's frame. [`ScytheApp::item_midi_notes`] reads the item itself.
-    pub fn item_view(&mut self, id: ItemId) -> Option<Item> {
-        let item = self.project.tracks.iter_mut().find_map(|t| t.item_mut(id))?;
-        let held: Vec<_> = item
-            .takes
-            .iter_mut()
-            .map(|t| match &mut t.source {
-                Source::Raw(chunk) => std::mem::take(&mut chunk.children),
-                _ => Vec::new(),
-            })
-            .collect();
-        let copy = item.clone();
-        for (take, children) in item.takes.iter_mut().zip(held) {
-            if let Source::Raw(chunk) = &mut take.source {
-                chunk.children = children;
-            }
-        }
-        Some(copy)
+    /// A copy of an item to draw it from; its takes' inline sources (MIDI events) are shared,
+    /// not copied.
+    pub fn item_view(&self, id: ItemId) -> Option<Item> {
+        self.project.find_item(id).map(|(_, item)| item.clone())
     }
 
     /// Saves the selected MIDI item's source as a standard MIDI file.

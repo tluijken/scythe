@@ -25,7 +25,7 @@ fn midi_item(s: &mut Session) -> (u64, u64) {
     )
     .unwrap();
     let mut take = Take::from_file("".into());
-    take.source = Source::Raw(chunk);
+    take.source = Source::Raw(chunk.into());
     let item = Item::new(0.0, 4.0, take);
     let id = item.id.0;
     s.edit("Add item", |p| p.tracks[0].items.push(item));

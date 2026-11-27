@@ -16,7 +16,7 @@ pub fn isolate(project: &Project, track: TrackId, items: &[ItemId], with_fx: boo
         return None;
     }
     let mut t = Track::new(source.name.clone());
-    t.items = kept;
+    t.items = kept.into();
     if with_fx {
         t.fx = source.fx.clone();
         t.fx_chain_prelude = source.fx_chain_prelude.clone();
@@ -47,7 +47,7 @@ mod tests {
         let b = Item::new(4.0, 1.0, Take::from_file("b.wav".into()));
         let c = Item::new(9.0, 1.0, Take::from_file("c.wav".into()));
         let ids = [a.id, b.id];
-        t.items = vec![a, b, c];
+        t.items = vec![a, b, c].into();
         p.add_track("other");
         let (iso, range) = isolate(&p, id, &ids, false).unwrap();
         assert_eq!(range, TimeRange::new(1.0, 5.0));

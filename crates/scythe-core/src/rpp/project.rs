@@ -1038,7 +1038,7 @@ fn parse_source(c: &Chunk) -> Source {
         return Source::Empty;
     }
     if kind == "SECTION" {
-        let Some(inner) = c.chunks("SOURCE").next() else { return Source::Raw(c.clone()) };
+        let Some(inner) = c.chunks("SOURCE").next() else { return Source::Raw(c.clone().into()) };
         let line = |key| c.find_line(key).map_or(0.0, |t| num(&t, 0, 0.0));
         return Source::Section(Section {
             inner: Box::new(parse_source(inner)),
@@ -1053,7 +1053,7 @@ fn parse_source(c: &Chunk) -> Source {
         Some(f) if FILE_SOURCE_TYPES.contains(&kind.as_str()) && c.children.len() == 1 => {
             Source::File(PathBuf::from(f))
         }
-        _ => Source::Raw(c.clone()),
+        _ => Source::Raw(c.clone().into()),
     }
 }
 
@@ -1883,7 +1883,7 @@ fn write_source(source: &Source, l: &LineMemo) -> Chunk {
         }
         Source::Empty => Chunk::new("SOURCE", &["EMPTY"]),
         Source::Section(s) => write_section(s),
-        Source::Raw(raw) => raw.clone(),
+        Source::Raw(raw) => Chunk::clone(raw),
     }
 }
 
