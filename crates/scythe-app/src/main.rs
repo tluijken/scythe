@@ -112,11 +112,22 @@ impl eframe::App for Shell {
         ui::frame(&mut self.app, ui);
         let moving =
             self.app.is_playing() || self.app.is_recording() || self.app.meters_moving() || self.app.busy.is_some();
+        let listening = self.app.project.tracks.iter().any(|t| t.armed)
+            || self.app.opening_devices().is_some()
+            || self.app.waiting_for_device()
+            || self.app.media_loading();
         self.app.session.release();
         // The playhead, clock and meters move at a steady rate while anything plays or rings
-        // out; otherwise a few frames a second keep the status current. Input and changes from
-        // the pump or the control API wake the window on their own.
-        ctx.request_repaint_after(if moving { ui::MOVING_FRAME } else { ui::IDLE_FRAME });
+        // out; otherwise a few frames a second keep the status current while input can arrive,
+        // and one a second when it cannot. Input and changes from the pump or the control API
+        // wake the window on their own.
+        ctx.request_repaint_after(if moving {
+            ui::MOVING_FRAME
+        } else if listening {
+            ui::IDLE_FRAME
+        } else {
+            ui::QUIET_FRAME
+        });
         if let Some(p) = &mut self.profile {
             p.frame(started.elapsed());
         }

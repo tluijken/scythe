@@ -44,8 +44,12 @@ pub const GAP: f32 = 10.0;
 /// Time between frames while the playhead or meters move: 30 frames a second, whatever the
 /// display's refresh rate. Drawing at a 144 Hz display's rate took most of a core.
 pub const MOVING_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
-/// Time between frames while nothing moves.
+/// Time between frames while nothing moves but something may start to without input: an armed
+/// track's input meter, a device opening, media loading.
 pub const IDLE_FRAME: std::time::Duration = std::time::Duration::from_millis(250);
+/// Time between frames while nothing moves and nothing is listening: what changes then (the
+/// pump, the control API, peaks and media finishing) wakes the window itself.
+pub const QUIET_FRAME: std::time::Duration = std::time::Duration::from_secs(1);
 const HEADER_H: f32 = 56.0;
 const RAIL_W: f32 = 56.0;
 const INSPECTOR_W: f32 = 300.0;
