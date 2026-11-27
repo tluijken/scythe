@@ -427,8 +427,9 @@ mod avx2 {
                             *av = _mm256_fmadd_ps(wv, *x, *av);
                         }
                     }
-                    wp = wp.add(rows);
-                    xp = xp.add(input.stride);
+                    // Wrapping: after the last channel both may point past the end of their slice.
+                    wp = wp.wrapping_add(rows);
+                    xp = xp.wrapping_add(input.stride);
                 }
             }
             for (i, a) in acc.iter().enumerate() {
