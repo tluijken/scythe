@@ -108,13 +108,15 @@ impl Activation {
 }
 
 /// Which code runs the matrix products and the activations: AVX2 with FMA where the CPU has
-/// them, else plain Rust the compiler vectorises for the target (SSE2 on any x86_64, NEON on
-/// aarch64).
+/// them, NEON on aarch64, else plain Rust the compiler vectorises for the target (SSE2 on any
+/// x86_64).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kernel {
     Portable,
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
 }
 
 impl Kernel {
@@ -127,7 +129,14 @@ impl Kernel {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             return Self::Avx2;
         }
-        Self::Portable
+        #[cfg(target_arch = "aarch64")]
+        {
+            Self::Neon
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            Self::Portable
+        }
     }
 }
 
@@ -209,16 +218,25 @@ fn add_product(
         // keep every read and write within the slices.
         #[cfg(target_arch = "x86_64")]
         Kernel::Avx2 => unsafe { avx2::product(w, rows, bias, inputs, out, out_stride, n) },
+        // SAFETY: every aarch64 CPU has NEON, and the asserts above keep every read and write
+        // within the slices.
+        #[cfg(target_arch = "aarch64")]
+        Kernel::Neon => unsafe { neon::product(w, rows, bias, inputs, out, out_stride, n) },
     }
 }
 
 /// Runs the activation over a row of `z` and adds the result to the head's row.
-#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+#[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_variables))]
 fn activate_into(kernel: Kernel, act: Activation, z: &mut [f32], head: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if kernel == Kernel::Avx2 && matches!(act, Activation::Tanh) {
         // SAFETY: `Kernel::Avx2` is only chosen on a CPU with AVX2 and FMA.
         return unsafe { avx2::tanh_into(z, head) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if kernel == Kernel::Neon && matches!(act, Activation::Tanh) {
+        // SAFETY: every aarch64 CPU has NEON.
+        return unsafe { neon::tanh_into(z, head) };
     }
     act.apply_all(z);
     head.iter_mut().zip(z.iter()).for_each(|(h, v)| *h += v);
@@ -484,6 +502,172 @@ mod avx2 {
         let e = _mm256_mul_ps(p, scale);
         let q = _mm256_div_ps(_mm256_sub_ps(set(1.0), e), _mm256_add_ps(set(1.0), e));
         _mm256_or_ps(_mm256_andnot_ps(sign, q), _mm256_and_ps(sign, x))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use std::arch::aarch64::*;
+
+    use super::{Input, portable};
+
+    /// [`super::add_product`] four columns to a vector, a tile of rows times a few vectors of
+    /// columns held in registers.
+    ///
+    /// # Safety
+    /// The bounds [`super::add_product`] asserts hold.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn product(
+        w: &[f32],
+        rows: usize,
+        bias: Option<&[f32]>,
+        inputs: &[Input],
+        out: &mut [f32],
+        out_stride: usize,
+        n: usize,
+    ) {
+        let mut r = 0;
+        while r < rows {
+            // SAFETY: as for this function.
+            r += unsafe {
+                match rows - r {
+                    6.. => rows_tile::<6, 4>(w, rows, bias, inputs, out, out_stride, n, r),
+                    4.. => rows_tile::<4, 4>(w, rows, bias, inputs, out, out_stride, n, r),
+                    2.. => rows_tile::<2, 8>(w, rows, bias, inputs, out, out_stride, n, r),
+                    _ => rows_tile::<1, 8>(w, rows, bias, inputs, out, out_stride, n, r),
+                }
+            };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "neon")]
+    unsafe fn rows_tile<const R: usize, const V: usize>(
+        w: &[f32],
+        rows: usize,
+        bias: Option<&[f32]>,
+        inputs: &[Input],
+        out: &mut [f32],
+        out_stride: usize,
+        n: usize,
+        r0: usize,
+    ) -> usize {
+        let mut t = 0;
+        // SAFETY: the columns stay below `n`, within the bounds the caller guarantees.
+        unsafe {
+            while t + 4 * V <= n {
+                tile::<R, V>(w, rows, bias, inputs, out, out_stride, r0, t);
+                t += 4 * V;
+            }
+            while t + 4 <= n {
+                tile::<R, 1>(w, rows, bias, inputs, out, out_stride, r0, t);
+                t += 4;
+            }
+        }
+        for t in t..n {
+            portable::tile::<R, 1, true>(w, rows, bias, inputs, out, out_stride, r0, t);
+        }
+        R
+    }
+
+    /// Rows `r0..r0 + R` of columns `t..t + 4 * V`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn tile<const R: usize, const V: usize>(
+        w: &[f32],
+        rows: usize,
+        bias: Option<&[f32]>,
+        inputs: &[Input],
+        out: &mut [f32],
+        out_stride: usize,
+        r0: usize,
+        t: usize,
+    ) {
+        let o = out.as_mut_ptr();
+        let mut acc = [[vdupq_n_f32(0.0); V]; R];
+        // SAFETY: the caller keeps rows `r0..r0 + R`, columns `t..t + 4 * V` and every input's
+        // channels over those columns within their slices.
+        unsafe {
+            for (i, a) in acc.iter_mut().enumerate() {
+                for (v, av) in a.iter_mut().enumerate() {
+                    *av = vld1q_f32(o.add((r0 + i) * out_stride + t + 4 * v));
+                }
+            }
+            if let Some(b) = bias {
+                for (i, a) in acc.iter_mut().enumerate() {
+                    let bv = vdupq_n_f32(*b.get_unchecked(r0 + i));
+                    a.iter_mut().for_each(|av| *av = vaddq_f32(*av, bv));
+                }
+            }
+            let mut wp = w.as_ptr().add(r0);
+            for input in inputs {
+                let mut xp = input.x.as_ptr().add(input.off + t);
+                for _ in 0..input.channels {
+                    let mut xv = [vdupq_n_f32(0.0); V];
+                    for (v, x) in xv.iter_mut().enumerate() {
+                        *x = vld1q_f32(xp.add(4 * v));
+                    }
+                    for (i, a) in acc.iter_mut().enumerate() {
+                        let wv = vld1q_dup_f32(wp.add(i));
+                        for (av, x) in a.iter_mut().zip(&xv) {
+                            *av = vfmaq_f32(*av, wv, *x);
+                        }
+                    }
+                    // Wrapping: after the last channel both may point past the end of their slice.
+                    wp = wp.wrapping_add(rows);
+                    xp = xp.wrapping_add(input.stride);
+                }
+            }
+            for (i, a) in acc.iter().enumerate() {
+                for (v, av) in a.iter().enumerate() {
+                    vst1q_f32(o.add((r0 + i) * out_stride + t + 4 * v), *av);
+                }
+            }
+        }
+    }
+
+    /// `z = tanh(z)` and `head += z`, four at a time.
+    #[target_feature(enable = "neon")]
+    pub(super) fn tanh_into(z: &mut [f32], head: &mut [f32]) {
+        let n = z.len().min(head.len());
+        let (z, head) = (&mut z[..n], &mut head[..n]);
+        let (zc, zr) = z.as_chunks_mut::<4>();
+        let (hc, hr) = head.as_chunks_mut::<4>();
+        for (zs, hs) in zc.iter_mut().zip(hc) {
+            // SAFETY: both chunks hold four floats.
+            unsafe {
+                let v = tanh(vld1q_f32(zs.as_ptr()));
+                vst1q_f32(zs.as_mut_ptr(), v);
+                vst1q_f32(hs.as_mut_ptr(), vaddq_f32(vld1q_f32(hs.as_ptr()), v));
+            }
+        }
+        for (zv, hv) in zr.iter_mut().zip(hr) {
+            *zv = super::tanh(*zv);
+            *hv += *zv;
+        }
+    }
+
+    /// [`super::tanh`] operation for operation, as `avx2::tanh` is: no fused multiply-adds, and
+    /// `vminnmq` for `f32::min`, which also gives 9 for a NaN.
+    #[target_feature(enable = "neon")]
+    fn tanh(x: float32x4_t) -> float32x4_t {
+        const SHIFT: f32 = 12_582_912.0;
+        let set = vdupq_n_f32;
+        let a = vminnmq_f32(vabsq_f32(x), set(9.0));
+        let y = vmulq_f32(set(-2.0), a);
+        let shifted = vaddq_f32(vmulq_f32(y, set(std::f32::consts::LOG2_E)), set(SHIFT));
+        let k = vsubq_f32(shifted, set(SHIFT));
+        let k_bits = vsubq_s32(vreinterpretq_s32_f32(shifted), vdupq_n_s32(SHIFT.to_bits() as i32));
+        let r = vaddq_f32(vsubq_f32(y, vmulq_f32(k, set(0.693_359_4))), vmulq_f32(k, set(2.121_944_4e-4)));
+        let mut p = set(1.0 / 5040.0);
+        for c in [1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 1.0 / 2.0, 1.0, 1.0] {
+            p = vaddq_f32(set(c), vmulq_f32(r, p));
+        }
+        let scale = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(k_bits, vdupq_n_s32(127))));
+        let e = vmulq_f32(p, scale);
+        let q = vdivq_f32(vsubq_f32(set(1.0), e), vaddq_f32(set(1.0), e));
+        vbslq_f32(vdupq_n_u32(0x8000_0000), x, q)
     }
 }
 
@@ -1176,6 +1360,8 @@ pub(crate) mod tests {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             all.push(Kernel::Avx2);
         }
+        #[cfg(target_arch = "aarch64")]
+        all.push(Kernel::Neon);
         all
     }
 
@@ -1207,7 +1393,7 @@ pub(crate) mod tests {
 
     /// Every kernel, over row counts that leave each tile's remainder and column counts that
     /// leave partial vectors, sums exactly as a plain loop in the documented order: with fused
-    /// multiply-adds for AVX2, as the portable kernel's target does otherwise.
+    /// multiply-adds for AVX2 and NEON, as the portable kernel's target does otherwise.
     #[test]
     fn product_kernels_match_the_plain_sum() {
         let fill = |len: usize, seed: usize| -> Vec<f32> {
