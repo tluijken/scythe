@@ -85,7 +85,7 @@ impl Activation {
 
     fn apply_all(self, xs: &mut [f32]) {
         match self {
-            Self::Tanh => tanh_all(xs),
+            Self::Tanh => xs.iter_mut().for_each(|x| *x = tanh(*x)),
             _ => xs.iter_mut().for_each(|x| *x = self.apply(*x)),
         }
     }
@@ -107,7 +107,32 @@ impl Activation {
     }
 }
 
-/// A dense `out × in` matrix, row major, with an optional bias.
+/// Which code runs the matrix products and the activations: AVX2 with FMA where the CPU has
+/// them, else plain Rust the compiler vectorises for the target (SSE2 on any x86_64, NEON on
+/// aarch64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kernel {
+    Portable,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+}
+
+impl Kernel {
+    /// The fastest this CPU runs, or the portable one when `SCYTHE_NAM_PORTABLE` is set.
+    fn detect() -> Self {
+        if std::env::var_os("SCYTHE_NAM_PORTABLE").is_some() {
+            return Self::Portable;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            return Self::Avx2;
+        }
+        Self::Portable
+    }
+}
+
+/// A dense `rows × cols` matrix with an optional bias, stored input major (`w[c * rows + r]`):
+/// a kernel walks the weights of a few rows in order, one input after the other.
 #[derive(Debug, Clone)]
 struct Dense {
     rows: usize,
@@ -117,74 +142,347 @@ struct Dense {
 }
 
 impl Dense {
+    /// Reads a row-major `rows × cols` matrix and then its bias.
     fn read(rows: usize, cols: usize, bias: bool, weights: &mut impl Iterator<Item = f32>) -> Self {
-        let w = weights.by_ref().take(rows * cols).collect();
+        let row_major: Vec<f32> = weights.by_ref().take(rows * cols).collect();
         let bias = bias.then(|| weights.by_ref().take(rows).collect());
-        Self { rows, cols, w, bias }
+        Self { rows, cols, w: input_major(rows, cols, |r, c| row_major[r * cols + c]), bias }
+    }
+
+    /// `out[r][t] += (b[r] +) Σ_c W[r][c] · x[c][x_off + t]` for `n` columns of channel-major
+    /// buffers with the given row strides.
+    #[allow(clippy::too_many_arguments)]
+    fn add_block(
+        &self,
+        kernel: Kernel,
+        x: &[f32],
+        x_stride: usize,
+        x_off: usize,
+        out: &mut [f32],
+        out_stride: usize,
+        n: usize,
+    ) {
+        let input = Input { x, stride: x_stride, off: x_off, channels: self.cols };
+        add_product(kernel, &self.w, self.rows, self.bias.as_deref(), &[input], out, out_stride, n);
     }
 }
 
-#[derive(Clone)]
-struct Layer {
-    dilation: usize,
-    /// One matrix per kernel tap; tap `k` reads the input `dilation * (kernel - 1 - k)` samples back.
-    conv: Vec<Dense>,
-    conv_bias: Vec<f32>,
-    mixin: Dense,
-    one_by_one: Dense,
+fn input_major(rows: usize, cols: usize, at: impl Fn(usize, usize) -> f32) -> Vec<f32> {
+    (0..cols).flat_map(|c| (0..rows).map(move |r| (r, c))).map(|(r, c)| at(r, c)).collect()
 }
 
-#[derive(Clone)]
-struct LayerArray {
-    config: ArrayConfig,
-    activation: Activation,
-    rechannel: Dense,
-    layers: Vec<Layer>,
-    head: Dense,
-    /// Per layer: its input, channel major, `backs[i] + ROOM` samples per channel: the
-    /// current block starts at `heads[i]`, preceded by `backs[i]` samples of history.
-    inbufs: Vec<Vec<f32>>,
-    backs: Vec<usize>,
-    heads: Vec<usize>,
+/// Consecutive inputs of a product: channel `c` of them is `x[c * stride + off..]`.
+#[derive(Clone, Copy)]
+struct Input<'a> {
+    x: &'a [f32],
+    stride: usize,
+    off: usize,
+    channels: usize,
 }
 
-impl LayerArray {
-    fn read(config: ArrayConfig, weights: &mut impl Iterator<Item = f32>) -> Result<Self, NamError> {
-        let ch = config.channels;
-        let conv_out = if config.gated { 2 * ch } else { ch };
-        let rechannel = Dense::read(ch, config.input_size, false, weights);
-        let mut layers = Vec::new();
-        for &dilation in &config.dilations {
-            // Stored as out, in, tap; split into one matrix per tap.
-            let raw: Vec<f32> = weights.by_ref().take(conv_out * ch * config.kernel_size).collect();
-            let conv = (0..config.kernel_size)
-                .map(|k| Dense {
-                    rows: conv_out,
-                    cols: ch,
-                    w: (0..conv_out * ch)
-                        .map(|rc| raw.get(rc * config.kernel_size + k).copied().unwrap_or(0.0))
-                        .collect(),
-                    bias: None,
-                })
-                .collect();
-            let conv_bias = weights.by_ref().take(conv_out).collect();
-            let mixin = Dense::read(conv_out, config.condition_size, false, weights);
-            let one_by_one = Dense::read(ch, ch, true, weights);
-            layers.push(Layer { dilation, conv, conv_bias, mixin, one_by_one });
+/// `out[r][t] += b[r] + Σ_c w[c][r] · in[c][t]` for `t < n`, `in` being the channels of
+/// `inputs` one after the other and `w` input major with `rows` per input. Every kernel sums
+/// in the same order: from `out`, then the bias, then the inputs in turn.
+#[allow(clippy::too_many_arguments)]
+fn add_product(
+    kernel: Kernel,
+    w: &[f32],
+    rows: usize,
+    bias: Option<&[f32]>,
+    inputs: &[Input],
+    out: &mut [f32],
+    out_stride: usize,
+    n: usize,
+) {
+    if rows == 0 || n == 0 {
+        return;
+    }
+    let cols: usize = inputs.iter().map(|i| i.channels).sum();
+    assert!(w.len() >= cols * rows && bias.is_none_or(|b| b.len() >= rows));
+    assert!((rows - 1) * out_stride + n <= out.len());
+    for i in inputs {
+        assert!(i.channels == 0 || (i.channels - 1) * i.stride + i.off + n <= i.x.len());
+    }
+    match kernel {
+        Kernel::Portable => portable::product(w, rows, bias, inputs, out, out_stride, n),
+        // SAFETY: `Kernel::Avx2` is only chosen on a CPU with AVX2 and FMA, and the asserts above
+        // keep every read and write within the slices.
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx2 => unsafe { avx2::product(w, rows, bias, inputs, out, out_stride, n) },
+    }
+}
+
+/// Runs the activation over a row of `z` and adds the result to the head's row.
+#[cfg_attr(not(target_arch = "x86_64"), allow(unused_variables))]
+fn activate_into(kernel: Kernel, act: Activation, z: &mut [f32], head: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if kernel == Kernel::Avx2 && matches!(act, Activation::Tanh) {
+        // SAFETY: `Kernel::Avx2` is only chosen on a CPU with AVX2 and FMA.
+        return unsafe { avx2::tanh_into(z, head) };
+    }
+    act.apply_all(z);
+    head.iter_mut().zip(z.iter()).for_each(|(h, v)| *h += v);
+}
+
+mod portable {
+    use super::Input;
+
+    pub(super) const FMA: bool = cfg!(any(target_arch = "aarch64", target_feature = "fma"));
+
+    /// Columns per tile: the compiler turns the tile's rows into vectors of the target's width.
+    const T: usize = 8;
+
+    pub(super) fn product(
+        w: &[f32],
+        rows: usize,
+        bias: Option<&[f32]>,
+        inputs: &[Input],
+        out: &mut [f32],
+        out_stride: usize,
+        n: usize,
+    ) {
+        let mut r = 0;
+        while r < rows {
+            r += match rows - r {
+                4.. => rows_tile::<4>(w, rows, bias, inputs, out, out_stride, n, r),
+                2.. => rows_tile::<2>(w, rows, bias, inputs, out, out_stride, n, r),
+                _ => rows_tile::<1>(w, rows, bias, inputs, out, out_stride, n, r),
+            };
         }
-        let head = Dense::read(config.head_size, ch, config.head_bias, weights);
-        let backs: Vec<usize> = config.dilations.iter().map(|d| d * (config.kernel_size - 1)).collect();
-        let inbufs = backs.iter().map(|b| vec![0.0; ch * (b + ROOM)]).collect();
-        let heads = backs.clone();
-        let activation = Activation::parse(&config.activation)?;
-        Ok(Self { activation, config, rechannel, layers, head, inbufs, backs, heads })
     }
 
-    fn weight_count(c: &ArrayConfig) -> usize {
-        let ch = c.channels;
-        let conv_out = if c.gated { 2 * ch } else { ch };
-        let per_layer = conv_out * ch * c.kernel_size + conv_out + conv_out * c.condition_size + ch * ch + ch;
-        ch * c.input_size + c.dilations.len() * per_layer + c.head_size * ch + if c.head_bias { c.head_size } else { 0 }
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn rows_tile<const R: usize>(
+        w: &[f32],
+        rows: usize,
+        bias: Option<&[f32]>,
+        inputs: &[Input],
+        out: &mut [f32],
+        out_stride: usize,
+        n: usize,
+        r0: usize,
+    ) -> usize {
+        let mut t = 0;
+        while t + T <= n {
+            tile::<R, T, FMA>(w, rows, bias, inputs, out, out_stride, r0, t);
+            t += T;
+        }
+        for t in t..n {
+            tile::<R, 1, FMA>(w, rows, bias, inputs, out, out_stride, r0, t);
+        }
+        R
+    }
+
+    /// Rows `r0..r0 + R` of columns `t..t + C`, the sums held in registers across all inputs.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(super) fn tile<const R: usize, const C: usize, const FMA: bool>(
+        w: &[f32],
+        rows: usize,
+        bias: Option<&[f32]>,
+        inputs: &[Input],
+        out: &mut [f32],
+        out_stride: usize,
+        r0: usize,
+        t: usize,
+    ) {
+        let madd = |w: f32, x: f32, a: f32| if FMA { w.mul_add(x, a) } else { a + w * x };
+        let mut acc = [[0f32; C]; R];
+        for (i, a) in acc.iter_mut().enumerate() {
+            a.copy_from_slice(&out[(r0 + i) * out_stride + t..][..C]);
+        }
+        if let Some(b) = bias {
+            for (i, a) in acc.iter_mut().enumerate() {
+                a.iter_mut().for_each(|v| *v += b[r0 + i]);
+            }
+        }
+        let mut wi = r0;
+        for input in inputs {
+            let mut xi = input.off + t;
+            for _ in 0..input.channels {
+                let xv: &[f32; C] = input.x[xi..xi + C].try_into().unwrap();
+                let wv: &[f32; R] = w[wi..wi + R].try_into().unwrap();
+                for (a, &wr) in acc.iter_mut().zip(wv) {
+                    for (av, &xc) in a.iter_mut().zip(xv) {
+                        *av = madd(wr, xc, *av);
+                    }
+                }
+                wi += rows;
+                xi += input.stride;
+            }
+        }
+        for (i, a) in acc.iter().enumerate() {
+            out[(r0 + i) * out_stride + t..][..C].copy_from_slice(a);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::*;
+
+    use super::{Input, portable};
+
+    /// [`super::add_product`] eight columns to a vector, a tile of rows times a few vectors of
+    /// columns held in registers.
+    ///
+    /// # Safety
+    /// The bounds [`super::add_product`] asserts hold.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn product(
+        w: &[f32],
+        rows: usize,
+        bias: Option<&[f32]>,
+        inputs: &[Input],
+        out: &mut [f32],
+        out_stride: usize,
+        n: usize,
+    ) {
+        let mut r = 0;
+        while r < rows {
+            // SAFETY: as for this function.
+            r += unsafe {
+                match rows - r {
+                    6.. => rows_tile::<6, 2>(w, rows, bias, inputs, out, out_stride, n, r),
+                    4.. => rows_tile::<4, 2>(w, rows, bias, inputs, out, out_stride, n, r),
+                    2.. => rows_tile::<2, 4>(w, rows, bias, inputs, out, out_stride, n, r),
+                    _ => rows_tile::<1, 4>(w, rows, bias, inputs, out, out_stride, n, r),
+                }
+            };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn rows_tile<const R: usize, const V: usize>(
+        w: &[f32],
+        rows: usize,
+        bias: Option<&[f32]>,
+        inputs: &[Input],
+        out: &mut [f32],
+        out_stride: usize,
+        n: usize,
+        r0: usize,
+    ) -> usize {
+        let mut t = 0;
+        // SAFETY: the columns stay below `n`, within the bounds the caller guarantees.
+        unsafe {
+            while t + 8 * V <= n {
+                tile::<R, V>(w, rows, bias, inputs, out, out_stride, r0, t);
+                t += 8 * V;
+            }
+            while t + 8 <= n {
+                tile::<R, 1>(w, rows, bias, inputs, out, out_stride, r0, t);
+                t += 8;
+            }
+        }
+        for t in t..n {
+            portable::tile::<R, 1, true>(w, rows, bias, inputs, out, out_stride, r0, t);
+        }
+        R
+    }
+
+    /// Rows `r0..r0 + R` of columns `t..t + 8 * V`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn tile<const R: usize, const V: usize>(
+        w: &[f32],
+        rows: usize,
+        bias: Option<&[f32]>,
+        inputs: &[Input],
+        out: &mut [f32],
+        out_stride: usize,
+        r0: usize,
+        t: usize,
+    ) {
+        let o = out.as_mut_ptr();
+        let mut acc = [[_mm256_setzero_ps(); V]; R];
+        // SAFETY: the caller keeps rows `r0..r0 + R`, columns `t..t + 8 * V` and every input's
+        // channels over those columns within their slices.
+        unsafe {
+            for (i, a) in acc.iter_mut().enumerate() {
+                for (v, av) in a.iter_mut().enumerate() {
+                    *av = _mm256_loadu_ps(o.add((r0 + i) * out_stride + t + 8 * v));
+                }
+            }
+            if let Some(b) = bias {
+                for (i, a) in acc.iter_mut().enumerate() {
+                    let bv = _mm256_set1_ps(*b.get_unchecked(r0 + i));
+                    a.iter_mut().for_each(|av| *av = _mm256_add_ps(*av, bv));
+                }
+            }
+            let mut wp = w.as_ptr().add(r0);
+            for input in inputs {
+                let mut xp = input.x.as_ptr().add(input.off + t);
+                for _ in 0..input.channels {
+                    let mut xv = [_mm256_setzero_ps(); V];
+                    for (v, x) in xv.iter_mut().enumerate() {
+                        *x = _mm256_loadu_ps(xp.add(8 * v));
+                    }
+                    for (i, a) in acc.iter_mut().enumerate() {
+                        let wv = _mm256_broadcast_ss(&*wp.add(i));
+                        for (av, x) in a.iter_mut().zip(&xv) {
+                            *av = _mm256_fmadd_ps(wv, *x, *av);
+                        }
+                    }
+                    wp = wp.add(rows);
+                    xp = xp.add(input.stride);
+                }
+            }
+            for (i, a) in acc.iter().enumerate() {
+                for (v, av) in a.iter().enumerate() {
+                    _mm256_storeu_ps(o.add((r0 + i) * out_stride + t + 8 * v), *av);
+                }
+            }
+        }
+    }
+
+    /// `z = tanh(z)` and `head += z`, eight at a time.
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn tanh_into(z: &mut [f32], head: &mut [f32]) {
+        let n = z.len().min(head.len());
+        let (z, head) = (&mut z[..n], &mut head[..n]);
+        let (zc, zr) = z.as_chunks_mut::<8>();
+        let (hc, hr) = head.as_chunks_mut::<8>();
+        for (zs, hs) in zc.iter_mut().zip(hc) {
+            // SAFETY: both chunks hold eight floats.
+            unsafe {
+                let v = tanh(_mm256_loadu_ps(zs.as_ptr()));
+                _mm256_storeu_ps(zs.as_mut_ptr(), v);
+                _mm256_storeu_ps(hs.as_mut_ptr(), _mm256_add_ps(_mm256_loadu_ps(hs.as_ptr()), v));
+            }
+        }
+        for (zv, hv) in zr.iter_mut().zip(hr) {
+            *zv = super::tanh(*zv);
+            *hv += *zv;
+        }
+    }
+
+    /// [`super::tanh`] operation for operation, so the two agree to the bit: a rounding
+    /// difference here (fused multiply-adds, a reciprocal for the division, a cheaper rational
+    /// approximation) reaches -90 dBFS at the output of high-gain projects.
+    #[target_feature(enable = "avx2,fma")]
+    fn tanh(x: __m256) -> __m256 {
+        const SHIFT: f32 = 12_582_912.0;
+        let set = _mm256_set1_ps;
+        let sign = set(-0.0);
+        let a = _mm256_min_ps(_mm256_andnot_ps(sign, x), set(9.0));
+        let y = _mm256_mul_ps(set(-2.0), a);
+        let shifted = _mm256_add_ps(_mm256_mul_ps(y, set(std::f32::consts::LOG2_E)), set(SHIFT));
+        let k = _mm256_sub_ps(shifted, set(SHIFT));
+        let k_bits = _mm256_sub_epi32(_mm256_castps_si256(shifted), _mm256_set1_epi32(SHIFT.to_bits() as i32));
+        let r =
+            _mm256_add_ps(_mm256_sub_ps(y, _mm256_mul_ps(k, set(0.693_359_4))), _mm256_mul_ps(k, set(2.121_944_4e-4)));
+        let mut p = set(1.0 / 5040.0);
+        for c in [1.0 / 720.0, 1.0 / 120.0, 1.0 / 24.0, 1.0 / 6.0, 1.0 / 2.0, 1.0, 1.0] {
+            p = _mm256_add_ps(set(c), _mm256_mul_ps(r, p));
+        }
+        let scale = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(k_bits, _mm256_set1_epi32(127))));
+        let e = _mm256_mul_ps(p, scale);
+        let q = _mm256_div_ps(_mm256_sub_ps(set(1.0), e), _mm256_add_ps(set(1.0), e));
+        _mm256_or_ps(_mm256_andnot_ps(sign, q), _mm256_and_ps(sign, x))
     }
 }
 
@@ -195,134 +493,8 @@ const BLOCK: usize = 512;
 /// the start: moving it after every block would copy far more than the block itself.
 const ROOM: usize = 4 * BLOCK;
 
-impl Dense {
-    /// `out[r][t] += Σ_c W[r][c] · x[c][x_off + t] (+ b[r])` for `n` columns of channel-major
-    /// buffers with the given row strides.
-    fn add_block(&self, x: &[f32], x_stride: usize, x_off: usize, out: &mut [f32], out_stride: usize, n: usize) {
-        add_all(&[Source { m: self, x, x_stride, x_off }], out, out_stride, n);
-    }
-}
-
-/// One product of [`add_all`]: matrix `m` times the columns of `x` from `x_off` on.
-struct Source<'a> {
-    m: &'a Dense,
-    x: &'a [f32],
-    x_stride: usize,
-    x_off: usize,
-}
-
-/// Adds the products of every source (all with the same rows) to `out`, as consecutive
-/// [`Dense::add_block`] calls would, the sums staying in registers across the sources.
-fn add_all(sources: &[Source], out: &mut [f32], out_stride: usize, n: usize) {
-    #[cfg(target_arch = "x86_64")]
-    if fma_available() {
-        // SAFETY: the CPU supports AVX2 and FMA.
-        return unsafe { add_all_fma(sources, out, out_stride, n) };
-    }
-    add_all_with::<false>(sources, out, out_stride, n);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn add_all_fma(sources: &[Source], out: &mut [f32], out_stride: usize, n: usize) {
-    add_all_with::<true>(sources, out, out_stride, n);
-}
-
-#[inline(always)]
-fn add_all_with<const FMA: bool>(sources: &[Source], out: &mut [f32], out_stride: usize, n: usize) {
-    let Some(rows) = sources.first().map(|s| s.m.rows) else { return };
-    let mut r = 0;
-    while r < rows {
-        r += match rows - r {
-            8.. => rows_tile::<8, FMA>(sources, r, out, out_stride, n),
-            4.. => rows_tile::<4, FMA>(sources, r, out, out_stride, n),
-            2.. => rows_tile::<2, FMA>(sources, r, out, out_stride, n),
-            _ => rows_tile::<1, FMA>(sources, r, out, out_stride, n),
-        };
-    }
-}
-
-/// Rows `r0..r0 + R`, eight columns at a time with the sums held in registers rather than
-/// written back after every input channel. Returns `R`.
-#[inline(always)]
-fn rows_tile<const R: usize, const FMA: bool>(
-    sources: &[Source],
-    r0: usize,
-    out: &mut [f32],
-    out_stride: usize,
-    n: usize,
-) -> usize {
-    const T: usize = 8;
-    let madd = |w: f32, x: f32, a: f32| if FMA { w.mul_add(x, a) } else { a + w * x };
-    let full = n / T * T;
-    let mut t = 0;
-    while t < full {
-        let mut acc = [[0f32; T]; R];
-        for (i, a) in acc.iter_mut().enumerate() {
-            a.copy_from_slice(&out[(r0 + i) * out_stride + t..][..T]);
-        }
-        for s in sources {
-            let cols = s.m.cols;
-            let w = &s.m.w[r0 * cols..(r0 + R) * cols];
-            if let Some(b) = &s.m.bias {
-                for (i, a) in acc.iter_mut().enumerate() {
-                    a.iter_mut().for_each(|v| *v += b[r0 + i]);
-                }
-            }
-            for c in 0..cols {
-                let xv: &[f32; T] = s.x[c * s.x_stride + s.x_off + t..][..T].try_into().unwrap();
-                for (i, a) in acc.iter_mut().enumerate() {
-                    let wv = w[i * cols + c];
-                    for k in 0..T {
-                        a[k] = madd(wv, xv[k], a[k]);
-                    }
-                }
-            }
-        }
-        for (i, a) in acc.iter().enumerate() {
-            out[(r0 + i) * out_stride + t..][..T].copy_from_slice(a);
-        }
-        t += T;
-    }
-    for i in 0..R {
-        let r = r0 + i;
-        let o = &mut out[r * out_stride + full..r * out_stride + n];
-        for s in sources {
-            if let Some(b) = &s.m.bias {
-                o.iter_mut().for_each(|v| *v += b[r]);
-            }
-            for c in 0..s.m.cols {
-                let wv = s.m.w[r * s.m.cols + c];
-                let xs = &s.x[c * s.x_stride + s.x_off + full..c * s.x_stride + s.x_off + n];
-                for (ov, xv) in o.iter_mut().zip(xs) {
-                    *ov = madd(wv, *xv, *ov);
-                }
-            }
-        }
-    }
-    R
-}
-
-#[cfg(target_arch = "x86_64")]
-fn fma_available() -> bool {
-    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-}
-
-/// `tanh` over a buffer, vectorised.
-fn tanh_all(xs: &mut [f32]) {
-    #[cfg(target_arch = "x86_64")]
-    if fma_available() {
-        // SAFETY: the CPU supports AVX2 and FMA.
-        return unsafe { tanh_all_fma(xs) };
-    }
-    xs.iter_mut().for_each(|x| *x = tanh(*x));
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn tanh_all_fma(xs: &mut [f32]) {
-    xs.iter_mut().for_each(|x| *x = tanh(*x));
-}
+/// Kernel sizes below this run as one product, with the sums kept in registers across the taps.
+const MAX_TAPS: usize = 8;
 
 /// `tanh` without branches or library calls, so a loop over it vectorises: `(1 - e) / (1 + e)`
 /// with `e = exp(-2|x|)` from a range-reduced polynomial. Within 2e-7 of `f32::tanh`.
@@ -346,6 +518,70 @@ fn tanh(x: f32) -> f32 {
 }
 
 #[derive(Clone)]
+struct Layer {
+    dilation: usize,
+    /// The dilated convolution and the condition's mix-in as one matrix: the inputs of tap 0
+    /// (reading `dilation * (kernel - 1)` samples back) first, the last tap's next, the
+    /// condition's last.
+    conv: Dense,
+    conv_bias: Vec<f32>,
+    one_by_one: Dense,
+}
+
+#[derive(Clone)]
+struct LayerArray {
+    config: ArrayConfig,
+    activation: Activation,
+    rechannel: Dense,
+    layers: Vec<Layer>,
+    head: Dense,
+    /// Per layer: its input, channel major, `backs[i] + ROOM` samples per channel: the
+    /// current block starts at `heads[i]`, preceded by `backs[i]` samples of history.
+    inbufs: Vec<Vec<f32>>,
+    backs: Vec<usize>,
+    heads: Vec<usize>,
+}
+
+impl LayerArray {
+    fn read(config: ArrayConfig, weights: &mut impl Iterator<Item = f32>) -> Result<Self, NamError> {
+        let ch = config.channels;
+        let k = config.kernel_size;
+        let cond = config.condition_size;
+        let conv_out = if config.gated { 2 * ch } else { ch };
+        let rechannel = Dense::read(ch, config.input_size, false, weights);
+        let mut layers = Vec::new();
+        for &dilation in &config.dilations {
+            // Stored as out, in, tap.
+            let taps: Vec<f32> = weights.by_ref().take(conv_out * ch * k).collect();
+            let conv_bias = weights.by_ref().take(conv_out).collect();
+            let mixin: Vec<f32> = weights.by_ref().take(conv_out * cond).collect();
+            let at = |r: usize, c: usize| match c.checked_sub(k * ch) {
+                None => taps.get((r * ch + c % ch) * k + c / ch),
+                Some(m) => mixin.get(r * cond + m),
+            };
+            let cols = k * ch + cond;
+            let w = input_major(conv_out, cols, |r, c| at(r, c).copied().unwrap_or(0.0));
+            let conv = Dense { rows: conv_out, cols, w, bias: None };
+            let one_by_one = Dense::read(ch, ch, true, weights);
+            layers.push(Layer { dilation, conv, conv_bias, one_by_one });
+        }
+        let head = Dense::read(config.head_size, ch, config.head_bias, weights);
+        let backs: Vec<usize> = config.dilations.iter().map(|d| d * (config.kernel_size - 1)).collect();
+        let inbufs = backs.iter().map(|b| vec![0.0; ch * (b + ROOM)]).collect();
+        let heads = backs.clone();
+        let activation = Activation::parse(&config.activation)?;
+        Ok(Self { activation, config, rechannel, layers, head, inbufs, backs, heads })
+    }
+
+    fn weight_count(c: &ArrayConfig) -> usize {
+        let ch = c.channels;
+        let conv_out = if c.gated { 2 * ch } else { ch };
+        let per_layer = conv_out * ch * c.kernel_size + conv_out + conv_out * c.condition_size + ch * ch + ch;
+        ch * c.input_size + c.dilations.len() * per_layer + c.head_size * ch + if c.head_bias { c.head_size } else { 0 }
+    }
+}
+
+#[derive(Clone)]
 pub struct NamModel {
     arrays: Vec<LayerArray>,
     head_scale: f32,
@@ -354,6 +590,7 @@ pub struct NamModel {
     z: Vec<f32>,
     head_acc: Vec<f32>,
     head_out: Vec<f32>,
+    kernel: Kernel,
     pub sample_rate: Option<f64>,
     pub loudness: Option<f64>,
 }
@@ -387,6 +624,10 @@ impl NamModel {
     }
 
     pub fn from_json(json: &[u8]) -> Result<Self, NamError> {
+        Self::from_json_with(json, Kernel::detect())
+    }
+
+    fn from_json_with(json: &[u8], kernel: Kernel) -> Result<Self, NamError> {
         let file: ModelFile = serde_json::from_slice(json)?;
         if file.architecture != "WaveNet" {
             return Err(NamError::Architecture(file.architecture));
@@ -416,6 +657,7 @@ impl NamModel {
             z: vec![0.0; 2 * widest * BLOCK],
             head_acc: vec![0.0; widest * BLOCK],
             head_out: vec![0.0; widest * BLOCK],
+            kernel,
             sample_rate: file.sample_rate,
             loudness: file.metadata.and_then(|m| m.loudness),
         };
@@ -465,6 +707,7 @@ impl NamModel {
         let n = buf.len();
         self.input[..n].copy_from_slice(buf);
         let cond: &[f32] = buf;
+        let kernel = self.kernel;
         for (ai, array) in self.arrays.iter_mut().enumerate() {
             let ch = array.config.channels;
             let conv_out = if array.config.gated { 2 * ch } else { ch };
@@ -488,7 +731,7 @@ impl NamModel {
                     for c in 0..ch {
                         first[c * stride + head..c * stride + head + n].fill(0.0);
                     }
-                    array.rechannel.add_block(&self.input, BLOCK, 0, &mut first[head..], stride, n);
+                    array.rechannel.add_block(kernel, &self.input, BLOCK, 0, &mut first[head..], stride, n);
                 }
                 let layer = &array.layers[li];
                 let z = &mut self.z[..conv_out * BLOCK];
@@ -496,38 +739,33 @@ impl NamModel {
                     z[r * BLOCK..r * BLOCK + n].fill(layer.conv_bias[r]);
                 }
                 let ib = &array.inbufs[li];
-                let source = |i: usize| match i.min(k) {
-                    tap if tap < k => Source {
-                        m: &layer.conv[tap],
-                        x: ib,
-                        x_stride: stride,
-                        x_off: head - layer.dilation * (k - 1 - tap),
-                    },
-                    _ => Source { m: &layer.mixin, x: cond, x_stride: n, x_off: 0 },
+                let input = |i: usize| match i.min(k) {
+                    tap if tap < k => Input { x: ib, stride, off: head - layer.dilation * (k - 1 - tap), channels: ch },
+                    _ => Input { x: cond, stride: n, off: 0, channels: array.config.condition_size },
                 };
-                if k < 8 {
-                    let sources: [Source; 8] = std::array::from_fn(source);
-                    add_all(&sources[..=k], z, BLOCK, n);
+                let rows = layer.conv.rows;
+                if k < MAX_TAPS {
+                    let inputs: [Input; MAX_TAPS] = std::array::from_fn(input);
+                    add_product(kernel, &layer.conv.w, rows, None, &inputs[..=k], z, BLOCK, n);
                 } else {
                     for i in 0..=k {
-                        add_all(&[source(i)], z, BLOCK, n);
+                        let w = &layer.conv.w[i * ch * rows..];
+                        add_product(kernel, w, rows, None, &[input(i)], z, BLOCK, n);
                     }
                 }
                 let act = array.activation;
                 for c in 0..ch {
                     let (top, rest) = z.split_at_mut((c + 1) * BLOCK);
                     let top = &mut top[c * BLOCK..c * BLOCK + n];
+                    let h = &mut self.head_acc[c * BLOCK..c * BLOCK + n];
                     if array.config.gated {
                         let gate = &rest[(ch - 1) * BLOCK..(ch - 1) * BLOCK + n];
-                        for (t, g) in top.iter_mut().zip(gate) {
+                        for ((t, g), hv) in top.iter_mut().zip(gate).zip(h) {
                             *t = act.apply(*t) * Activation::Sigmoid.apply(*g);
+                            *hv += *t;
                         }
                     } else {
-                        act.apply_all(top);
-                    }
-                    let h = &mut self.head_acc[c * BLOCK..c * BLOCK + n];
-                    for (hv, t) in h.iter_mut().zip(top.iter()) {
-                        *hv += t;
+                        activate_into(kernel, act, top, h);
                     }
                 }
                 // Residual: next input = this input + 1x1(z), written to the next layer's buffer
@@ -544,7 +782,7 @@ impl NamModel {
                     let src = &cur[c * stride + head..c * stride + head + n];
                     dst[c * dst_stride + dst_off..c * dst_stride + dst_off + n].copy_from_slice(src);
                 }
-                layer.one_by_one.add_block(&self.z, BLOCK, 0, &mut dst[dst_off..], dst_stride, n);
+                layer.one_by_one.add_block(kernel, &self.z, BLOCK, 0, &mut dst[dst_off..], dst_stride, n);
                 array.heads[li] = head + n;
                 if head + n + BLOCK > stride {
                     // Out of room: the newest `back` samples become the history at the start.
@@ -559,7 +797,7 @@ impl NamModel {
             for r in 0..hs {
                 self.head_out[r * BLOCK..r * BLOCK + n].fill(0.0);
             }
-            array.head.add_block(&self.head_acc, BLOCK, 0, &mut self.head_out, BLOCK, n);
+            array.head.add_block(kernel, &self.head_acc, BLOCK, 0, &mut self.head_out, BLOCK, n);
         }
         for (o, h) in buf.iter_mut().zip(&self.head_out[..n]) {
             *o = h * self.head_scale;
@@ -930,41 +1168,155 @@ impl Effect for NamEffect {
 pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn fast_tanh_follows_the_library() {
-        let mut worst = 0.0f32;
-        for i in -2_000_000..=2_000_000 {
-            let x = i as f32 * 1e-5;
-            let mut v = [x];
-            tanh_all(&mut v);
-            worst = worst.max((v[0] - x.tanh()).abs());
-            assert_eq!(v[0].is_sign_negative(), x.is_sign_negative(), "sign at {x}");
+    /// The kernels this CPU runs.
+    fn kernels() -> Vec<Kernel> {
+        let mut all = vec![Kernel::Portable];
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            all.push(Kernel::Avx2);
         }
-        assert!(worst < 2e-7, "worst error {worst}");
-        let mut big = [1e30f32, -1e30, 0.0];
-        tanh_all(&mut big);
-        assert_eq!(big, [1.0, -1.0, 0.0]);
+        all
     }
 
     #[test]
-    fn tiled_dense_matches_the_plain_sum() {
-        let (rows, cols, n) = (13, 5, 37);
-        let w: Vec<f32> = (0..rows * cols).map(|i| ((i * 37 % 11) as f32 - 5.0) * 0.1).collect();
-        let bias: Vec<f32> = (0..rows).map(|i| i as f32 * 0.01).collect();
-        let d = Dense { rows, cols, w: w.clone(), bias: Some(bias.clone()) };
-        let x: Vec<f32> = (0..cols * 50).map(|i| ((i * 13 % 7) as f32 - 3.0) * 0.2).collect();
-        let mut out = vec![0.5f32; rows * 40];
-        d.add_block(&x, 50, 3, &mut out, 40, n);
-        for r in 0..rows {
-            for t in 0..40 {
-                let want = if t < n {
-                    0.5 + bias[r] + (0..cols).map(|c| w[r * cols + c] * x[c * 50 + 3 + t]).sum::<f32>()
-                } else {
-                    0.5
-                };
-                assert!((out[r * 40 + t] - want).abs() < 1e-5, "row {r} col {t}");
+    fn fast_tanh_follows_the_library() {
+        let xs: Vec<f32> = (-2_000_000..=2_000_000).map(|i| i as f32 * 1e-5).collect();
+        for kernel in kernels() {
+            let mut v = xs.clone();
+            let mut head = vec![0.5f32; xs.len()];
+            activate_into(kernel, Activation::Tanh, &mut v, &mut head);
+            let mut worst = 0.0f32;
+            for ((&x, &y), &h) in xs.iter().zip(&v).zip(&head) {
+                assert_eq!(y.to_bits(), tanh(x).to_bits(), "{kernel:?} at {x}");
+                assert_eq!(h, 0.5 + y);
+                worst = worst.max((y - x.tanh()).abs());
+                assert_eq!(y.is_sign_negative(), x.is_sign_negative(), "sign at {x}");
+            }
+            assert!(worst < 2e-7, "{kernel:?}: worst error {worst}");
+            let mut big = [1e30f32, -1e30, 0.0, -0.0, 20.0, -20.0, 1e-30, 3.0, -7.9];
+            activate_into(kernel, Activation::Tanh, &mut big, &mut [0.0; 9]);
+            assert_eq!(&big[..6], [1.0, -1.0, 0.0, -0.0, 1.0, -1.0]);
+            assert!(big[3].is_sign_negative());
+            assert_eq!(
+                big[6..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                [1e-30f32, 3.0, -7.9].map(|x| tanh(x).to_bits())
+            );
+        }
+    }
+
+    /// Every kernel, over row counts that leave each tile's remainder and column counts that
+    /// leave partial vectors, sums exactly as a plain loop in the documented order: with fused
+    /// multiply-adds for AVX2, as the portable kernel's target does otherwise.
+    #[test]
+    fn product_kernels_match_the_plain_sum() {
+        let fill = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len).map(|i| (((i + seed) * 7919 % 211) as f32 - 105.0) / 97.0).collect()
+        };
+        for kernel in kernels() {
+            let fma = kernel != Kernel::Portable || portable::FMA;
+            for rows in [1, 2, 3, 4, 5, 7, 8, 13, 16, 17] {
+                for n in [1, 7, 8, 9, 23, 24, 31, 33, 100, 512] {
+                    let (sa, sb) = (n + 9, n + 40);
+                    let (ca, cb) = (5, 3);
+                    let xa = fill(ca * sa, 1);
+                    let xb = fill(cb * sb, 2);
+                    let inputs = [
+                        Input { x: &xa, stride: sa, off: 4, channels: ca },
+                        Input { x: &xb, stride: sb, off: 37, channels: cb },
+                    ];
+                    let w = fill((ca + cb) * rows, 3);
+                    let bias = fill(rows, 4);
+                    for b in [None, Some(&bias[..])] {
+                        let stride = n + 5;
+                        let start = fill(rows * stride, 5);
+                        let mut out = start.clone();
+                        add_product(kernel, &w, rows, b, &inputs, &mut out, stride, n);
+                        for r in 0..rows {
+                            for t in 0..stride {
+                                let mut want = start[r * stride + t];
+                                if t < n {
+                                    if let Some(b) = b {
+                                        want += b[r];
+                                    }
+                                    let mut c = 0;
+                                    for input in &inputs {
+                                        for ic in 0..input.channels {
+                                            let (wv, xv) =
+                                                (w[c * rows + r], input.x[ic * input.stride + input.off + t]);
+                                            want = if fma { wv.mul_add(xv, want) } else { want + wv * xv };
+                                            c += 1;
+                                        }
+                                    }
+                                }
+                                let got = out[r * stride + t];
+                                assert_eq!(got.to_bits(), want.to_bits(), "{kernel:?} rows {rows} n {n} at {r}, {t}");
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+
+    /// A model the size of NAM's standard preset with random weights: every kernel gives the
+    /// same output to within float rounding (to the bit where the portable kernel fuses
+    /// multiply-adds too, as on aarch64), and loading stores each matrix as the file does.
+    #[test]
+    fn kernels_agree_on_a_standard_model() {
+        let array = |input: usize, ch: usize, head: usize, bias: bool| {
+            format!(
+                r#"{{"input_size": {input}, "condition_size": 1, "head_size": {head}, "channels": {ch},
+                  "kernel_size": 3, "dilations": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512], "activation": "Tanh",
+                  "gated": false, "head_bias": {bias}}}"#
+            )
+        };
+        let configs = [(1, 16, 8, false), (16, 8, 1, true)];
+        let count: usize = configs
+            .iter()
+            .map(|&(input, ch, head, bias)| {
+                let per_layer = ch * ch * 3 + ch + ch + ch * ch + ch;
+                ch * input + 10 * per_layer + head * ch + if bias { head } else { 0 }
+            })
+            .sum::<usize>()
+            + 1;
+        let weights: Vec<String> =
+            (0..count).map(|i| format!("{}", (((i * 7919) % 199) as f32 - 99.0) / 400.0)).collect();
+        let layers: Vec<String> = configs.iter().map(|&(i, c, h, b)| array(i, c, h, b)).collect();
+        let json = format!(
+            r#"{{"architecture": "WaveNet", "config": {{"layers": [{}], "head_scale": 0.02}}, "weights": [{}]}}"#,
+            layers.join(","),
+            weights.join(",")
+        );
+        let input: Vec<f32> =
+            (0..20_000).map(|i| ((i as f32) * 0.031).sin() * 0.7 * ((i as f32) * 0.0007).cos()).collect();
+        let runs: Vec<Vec<f32>> = kernels()
+            .into_iter()
+            .map(|kernel| {
+                let mut model = NamModel::from_json_with(json.as_bytes(), kernel).unwrap();
+                let mut out = input.clone();
+                for chunk in out.chunks_mut(300) {
+                    model.process(chunk);
+                }
+                out
+            })
+            .collect();
+        let peak = runs[0].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 1e-3, "peak {peak}");
+        for run in &runs[1..] {
+            let worst = run.iter().zip(&runs[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-5 * peak, "worst difference {worst}, peak {peak}");
+            if portable::FMA {
+                assert_eq!(run, &runs[0], "with fused multiply-adds the portable kernel sums as AVX2 does");
+            }
+        }
+        let model = NamModel::from_json_with(json.as_bytes(), Kernel::Portable).unwrap();
+        let first = &model.arrays[0].layers[0];
+        let w: Vec<f32> = weights.iter().map(|v| v.parse().unwrap()).collect();
+        let (ch, rechannel) = (16, 16);
+        // Tap 1, input channel 2, output 5: the file's (out, in, tap) order.
+        assert_eq!(first.conv.w[(ch + 2) * ch + 5], w[rechannel + (5 * ch + 2) * 3 + 1]);
+        // The condition's mix-in, output 5.
+        assert_eq!(first.conv.w[3 * ch * ch + 5], w[rechannel + ch * ch * 3 + ch + 5]);
     }
 
     /// One layer array, one channel, kernel 2, dilation 2: every term of the forward pass can
