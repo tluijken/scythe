@@ -102,15 +102,20 @@ impl CurveSpec {
     pub fn build(self, sample_rate: u32) -> Curve {
         let threshold = self.threshold.max(1e-12);
         let slope = 1.0 - 1.0 / self.ratio;
+        let knee = 10f64.powf(self.knee_db / 20.0);
+        let onset = if self.knee_db > 0.0 { threshold / knee } else { threshold };
         Curve {
             threshold,
             slope,
             knee_db: self.knee_db,
-            knee: 10f64.powf(self.knee_db / 20.0),
+            knee,
+            onset,
+            quiet: quiet_below(threshold, onset, self.knee_db),
             soft_knee: self.soft_knee,
             classic_attack: self.classic_attack,
             attack: coefficient(self.attack_frames),
             release_ms: self.release_ms,
+            release: coefficient(self.release_ms * 0.001 * sample_rate as f64),
             auto_release: self.auto_release,
             // ReaXcomp ratios under 1:1 expand, and make up nothing.
             makeup: if self.auto_makeup && slope > 0.0 { 10f64.powf(-slope * threshold.log10() / 2.0) } else { 1.0 },
@@ -126,13 +131,31 @@ pub(crate) struct Curve {
     slope: f64,
     knee_db: f64,
     knee: f64,
+    /// Where reduction begins: the threshold, or the bottom of the knee.
+    onset: f64,
+    /// Envelope levels up to this one are certain to be below the onset.
+    quiet: f64,
     soft_knee: bool,
     classic_attack: bool,
     attack: f64,
     release_ms: f64,
+    /// The coefficient for `release_ms`.
+    release: f64,
     auto_release: bool,
     makeup: f64,
     sample_rate: u32,
+}
+
+/// With a knee, the margin keeps the bound clear of rounding in `Curve::reduction_db`, where a
+/// level just under the onset has to come out below the knee.
+fn quiet_below(threshold: f64, onset: f64, knee_db: f64) -> f64 {
+    if knee_db <= 0.0 {
+        threshold
+    } else if knee_db < 300.0 {
+        onset * (1.0 - 1e-9)
+    } else {
+        -1.0
+    }
 }
 
 fn coefficient(frames: f64) -> f64 {
@@ -157,20 +180,28 @@ impl Envelope {
             // Rising levels start from where reduction begins: below it the envelope is
             // irrelevant (unless the legacy options ask for the classic attack).
             if !c.classic_attack {
-                self.env = self.env.max(c.onset());
+                self.env = self.env.max(c.onset);
             }
             self.env = level + c.attack * (self.env - level);
         } else {
             self.env = level + c.release(self.reduction_db) * (self.env - level);
         }
         self.reduction_db = c.reduction_db(self.env);
-        10f64.powf(-self.reduction_db / 20.0) * c.makeup
+        if self.reduction_db == 0.0 { c.makeup } else { 10f64.powf(-self.reduction_db / 20.0) * c.makeup }
     }
 }
 
 impl Curve {
     /// Gain reduction in dB for envelope level `env`.
     fn reduction_db(&self, env: f64) -> f64 {
+        if env <= self.quiet {
+            return self.slope * 0.0;
+        }
+        self.curve_db(env)
+    }
+
+    /// [`Self::reduction_db`] worked out in full, quiet levels too.
+    fn curve_db(&self, env: f64) -> f64 {
         let x = env / self.threshold;
         let over = 20.0 * x.max(1e-30).log10();
         let k = self.knee_db;
@@ -187,22 +218,17 @@ impl Curve {
     }
 
     fn release(&self, reduction_db: f64) -> f64 {
-        let ms = if self.auto_release {
-            self.release_ms.max(AUTO_RELEASE_MS_PER_DB * reduction_db)
+        let ms = AUTO_RELEASE_MS_PER_DB * reduction_db;
+        if self.auto_release && ms > self.release_ms {
+            coefficient(ms * 0.001 * self.sample_rate as f64)
         } else {
-            self.release_ms
-        };
-        coefficient(ms * 0.001 * self.sample_rate as f64)
+            self.release
+        }
     }
 
     /// The steady-state output in dB for an input at `in_db`.
     pub(crate) fn output_db(&self, in_db: f64) -> f64 {
         in_db - self.reduction_db(10f64.powf(in_db / 20.0)) + 20.0 * self.makeup.log10()
-    }
-
-    /// Where reduction begins: the threshold, or the bottom of the knee.
-    fn onset(&self) -> f64 {
-        if self.knee_db > 0.0 { self.threshold / self.knee } else { self.threshold }
     }
 }
 
@@ -430,5 +456,22 @@ mod tests {
         params[17] = 0.0;
         let legacy = Compressor::from_reacomp(&chunk(&params), 48000).unwrap();
         assert!((legacy.settings.curve.reduction_db(0.2512) - 2.4089).abs() < 1e-3);
+    }
+
+    /// Levels the curve skips as quiet get exactly the reduction it works out for them.
+    #[test]
+    fn quiet_levels_match_the_full_curve() {
+        for (threshold, knee, legacy) in [(0.2512, 0.0, 0.0), (0.2512, 0.5, 0.25), (0.01, 0.25, 0.0), (0.9, 1.0, 0.25)]
+        {
+            let mut params = DEFAULTS.to_vec();
+            (params[0], params[1], params[14], params[17]) = (threshold, 0.0303, knee, legacy);
+            let curve = Compressor::from_reacomp(&chunk(&params), 48000).unwrap().settings.curve;
+            for i in 0..200_000 {
+                let env = curve.onset * (1.0 + (i as f64 - 100_000.0) * 1e-11);
+                for env in [env, env * 1e-3, curve.threshold * (1.0 + (i as f64 - 100_000.0) * 1e-15)] {
+                    assert_eq!(curve.reduction_db(env).to_bits(), curve.curve_db(env).to_bits(), "{env}");
+                }
+            }
+        }
     }
 }

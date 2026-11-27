@@ -120,6 +120,11 @@ impl Limiter {
         }
         self.fast = best;
         let release = self.release_db_s() / self.sample_rate as f64;
+        if self.fast == m && self.slow_db <= release {
+            // What the full path below gives: no fast reduction, the slow one runs out.
+            self.slow_db = (self.slow_db - release).max(0.0);
+            return m;
+        }
         let fast_db = 20.0 * (m / self.fast).log10();
         self.slow_db = if fast_db > self.slow_db {
             fast_db.min(self.slow_db + 4.0 * release)

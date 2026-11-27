@@ -428,12 +428,14 @@ impl Rms {
             *sum += new - old;
         }
         self.squares[self.at] = sq;
-        self.at = (self.at + 1) % n;
-        if self.at == 0 {
+        self.at += 1;
+        if self.at == n {
+            self.at = 0;
             // Resum now and then so rounding cannot drift.
             self.sum = self.squares.iter().fold([0.0; 2], |s, v| [s[0] + v[0], s[1] + v[1]]);
         }
-        (self.sum[0].max(0.0) / n as f64).sqrt().max((self.sum[1].max(0.0) / n as f64).sqrt())
+        // Division and sqrt are monotonic, so the louder sum gives the louder channel's RMS.
+        (self.sum[0].max(self.sum[1]).max(0.0) / n as f64).sqrt()
     }
 
     pub fn reset(&mut self) {
