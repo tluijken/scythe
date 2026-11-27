@@ -699,7 +699,7 @@ impl Processor {
     }
 
     fn write_interleaved<T: SizedSample + FromSample<f32>>(&mut self, out: &mut [T], channels: usize) {
-        for chunk in out.chunks_mut(channels * RenderScratch::MAX_BLOCK) {
+        for chunk in out.chunks_mut(channels * RenderScratch::PLUGIN_BLOCK) {
             let frames = chunk.len() / channels;
             self.process(frames);
             match &self.out_map {
@@ -827,7 +827,7 @@ impl Output {
     fn null(proc: Arc<Mutex<Processor>>, sample_rate: u32, block: usize) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_t = stop.clone();
-        let block = block.clamp(16, RenderScratch::MAX_BLOCK);
+        let block = block.clamp(16, RenderScratch::PLUGIN_BLOCK);
         let period = Duration::from_secs_f64(block as f64 / sample_rate as f64);
         let thread = std::thread::Builder::new()
             .name("scythe-null-audio".into())

@@ -675,7 +675,12 @@ pub struct RenderScratch {
 }
 
 impl RenderScratch {
-    pub const MAX_BLOCK: usize = 2048;
+    /// The most frames a block holds; offline renders go this many at a time.
+    pub const MAX_BLOCK: usize = 8192;
+    /// The most frames hosted plugins are prepared for and the live engine renders at once.
+    /// Longer blocks reach hosted plugins in pieces of this many frames, and pan envelopes
+    /// ramp within such pieces, so the samples do not depend on how long the blocks are.
+    pub const PLUGIN_BLOCK: usize = 2048;
 
     pub fn new(max_tracks: usize) -> Self {
         Self {
@@ -1844,32 +1849,35 @@ impl RenderGraph {
             }
             (Some(auto), true) => {
                 // The fader acts where the signal leaves the track's effects.
-                let start = position;
                 let sr_f = self.sample_rate as f64;
                 let mut at = 0;
-                let end = start + n as i64;
-                let mut g0 = auto.gains_at(start, end, sr_f);
                 while at < n {
-                    // Steps stay on a fixed grid, so they never straddle a pan grid boundary.
-                    let frame = start + at as i64;
-                    let len = ((Automation::STEP - frame.rem_euclid(Automation::STEP)) as usize).min(n - at);
-                    let t0 = frame as f64 / sr_f;
-                    let g1 = auto.gains_at(frame + len as i64, end, sr_f);
-                    if auto.exact_between(t0, t0 + len as f64 / sr_f) {
+                    let piece_end = (at + RenderScratch::PLUGIN_BLOCK).min(n);
+                    let end = position + piece_end as i64;
+                    let mut g0 = auto.gains_at(position + at as i64, end, sr_f);
+                    while at < piece_end {
+                        // Steps stay on a fixed grid, so they never straddle a pan grid boundary.
+                        let frame = position + at as i64;
+                        let len =
+                            ((Automation::STEP - frame.rem_euclid(Automation::STEP)) as usize).min(piece_end - at);
+                        let t0 = frame as f64 / sr_f;
+                        let g1 = auto.gains_at(frame + len as i64, end, sr_f);
+                        if auto.exact_between(t0, t0 + len as f64 / sr_f) {
+                            for i in 0..len {
+                                let g = auto.gains_at(frame + i as i64, end, sr_f);
+                                crate::mix::apply(&g, &mut tl[at + i], &mut tr[at + i]);
+                            }
+                            g0 = g1;
+                            at += len;
+                            continue;
+                        }
                         for i in 0..len {
-                            let g = auto.gains_at(frame + i as i64, end, sr_f);
+                            let g = crate::mix::lerp(&g0, &g1, i as f32 / len as f32);
                             crate::mix::apply(&g, &mut tl[at + i], &mut tr[at + i]);
                         }
                         g0 = g1;
                         at += len;
-                        continue;
                     }
-                    for i in 0..len {
-                        let g = crate::mix::lerp(&g0, &g1, i as f32 / len as f32);
-                        crate::mix::apply(&g, &mut tl[at + i], &mut tr[at + i]);
-                    }
-                    g0 = g1;
-                    at += len;
                 }
             }
         }
@@ -3122,6 +3130,24 @@ mod tests {
         g.master_meter.probe.latest(Side::Post, &mut got);
         for i in 0..10 {
             assert!((got[i] - (l[i] + r[i]) * 0.5).abs() < 1e-6 && got[i] < 0.9, "{got:?}");
+        }
+    }
+
+    /// Pan envelopes ramp within pieces of `PLUGIN_BLOCK` frames, so a long block holds the
+    /// samples its pieces rendered one by one would.
+    #[test]
+    fn a_long_block_pans_as_its_pieces_would() {
+        let mut p = project_with_item(0.0, 200.0);
+        let mut pan = Envelope::new(EnvelopeKind::Pan);
+        pan.points = vec![scythe_core::EnvPoint::new(0.0, -1.0), scythe_core::EnvPoint::new(150.0, 1.0)];
+        p.tracks[0].envelopes.push(pan);
+        let g = graph_with(&p, ones(20_000));
+        let n = RenderScratch::PLUGIN_BLOCK;
+        let start = 300;
+        let (l, r) = render(&g, start, 4 * n);
+        for k in 0..4 {
+            let (pl, pr) = render(&g, start + (k * n) as i64, n);
+            assert_eq!((&pl[..], &pr[..]), (&l[k * n..(k + 1) * n], &r[k * n..(k + 1) * n]), "piece {k}");
         }
     }
 

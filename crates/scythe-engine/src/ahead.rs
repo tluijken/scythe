@@ -31,7 +31,7 @@ use crate::render::{AheadPlan, LiveInput, MAX_SINK_CHANNELS, RenderGraph, Render
 /// Chunks in flight: enough for a long render-ahead at small chunks.
 const CHUNKS: usize = 512;
 /// Most frames one chunk holds.
-pub const MAX_CHUNK: usize = RenderScratch::MAX_BLOCK;
+pub const MAX_CHUNK: usize = RenderScratch::PLUGIN_BLOCK;
 
 /// REAPER's Preferences > Audio > Buffering, as far as Scythe follows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
