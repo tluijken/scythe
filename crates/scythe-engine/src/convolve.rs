@@ -43,39 +43,90 @@ pub struct Kernel {
     stages: Vec<StageKernel>,
 }
 
+/// The stages a response of `len` samples has: block size, and the part of the response each
+/// covers.
+fn stage_ranges(len: usize) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> {
+    let mut done = false;
+    STAGES.iter().enumerate().map_while(move |(i, &(size, start))| {
+        if done || len <= start {
+            return None;
+        }
+        // A stage too short to be worth its transforms is left to the one before.
+        let end = match STAGES.get(i + 1) {
+            Some(&(next, next_start)) if len >= next_start + 2 * next => next_start,
+            _ => len,
+        };
+        done = end == len;
+        Some((size, start..end))
+    })
+}
+
+/// Transforms each `size` samples of `ir` into the `size + 1` bins of `parts` they fill.
+fn transform_parts(
+    fft: &dyn RealToComplex<f32>,
+    ir: &[f32],
+    size: usize,
+    (buf, spec, scratch): (&mut [f32], &mut [Complex32], &mut [Complex32]),
+    parts: &mut [Complex32],
+) {
+    for (chunk, part) in ir.chunks(size).zip(parts.chunks_exact_mut(size + 1)) {
+        buf.fill(0.0);
+        buf[..chunk.len()].copy_from_slice(chunk);
+        fft.process_with_scratch(buf, spec, scratch).expect("fft size");
+        part.copy_from_slice(spec);
+    }
+}
+
 impl Kernel {
     pub fn new(ir: &[f32]) -> Arc<Self> {
         let mut planner = RealFftPlanner::<f32>::new();
         let head = ir[..ir.len().min(P)].iter().rev().copied().collect();
         let mut stages = Vec::new();
-        for (i, &(size, start)) in STAGES.iter().enumerate() {
-            if ir.len() <= start {
-                break;
-            }
-            // A stage too short to be worth its transforms is left to the one before.
-            let end = match STAGES.get(i + 1) {
-                Some(&(next, next_start)) if ir.len() >= next_start + 2 * next => next_start,
-                _ => ir.len(),
-            };
+        for (size, range) in stage_ranges(ir.len()) {
             let fft = planner.plan_fft_forward(2 * size);
             let ifft = planner.plan_fft_inverse(2 * size);
             let mut scratch = fft.make_scratch_vec();
             let mut buf = vec![0.0f32; 2 * size];
             let mut spec = fft.make_output_vec();
-            let mut parts = Vec::new();
-            for chunk in ir[start..end].chunks(size) {
-                buf.fill(0.0);
-                buf[..chunk.len()].copy_from_slice(chunk);
-                fft.process_with_scratch(&mut buf, &mut spec, &mut scratch).expect("fft size");
-                parts.extend_from_slice(&spec);
-            }
+            let mut parts = vec![Complex32::default(); range.len().div_ceil(size) * (size + 1)];
+            transform_parts(&*fft, &ir[range], size, (&mut buf, &mut spec, &mut scratch), &mut parts);
             stages.push(StageKernel { size, parts, fft, ifft });
-            if end == ir.len() {
-                break;
-            }
         }
         Arc::new(Self { head, stages })
     }
+
+    /// Buffers for [`Kernel::refill`].
+    pub fn scratch(&self) -> KernelScratch {
+        let largest = self.stages.iter().map(|s| s.size).max().unwrap_or(0);
+        let scratch = self.stages.iter().map(|s| s.fft.get_scratch_len()).max().unwrap_or(0);
+        KernelScratch {
+            buf: vec![0.0; 2 * largest],
+            spec: vec![Complex32::default(); largest + 1],
+            scratch: vec![Complex32::default(); scratch],
+        }
+    }
+
+    /// Makes this the kernel [`Kernel::new`] makes of `ir` without allocating, for a response
+    /// as long as the one it was made of.
+    pub fn refill(&mut self, ir: &[f32], scratch: &mut KernelScratch) {
+        debug_assert_eq!(stage_ranges(ir.len()).count(), self.stages.len());
+        let skip = ir.len() - self.head.len();
+        for (h, x) in self.head.iter_mut().zip(ir.iter().rev().skip(skip)) {
+            *h = *x;
+        }
+        for (stage, (size, range)) in self.stages.iter_mut().zip(stage_ranges(ir.len())) {
+            let KernelScratch { buf, spec, scratch } = scratch;
+            let work = (&mut buf[..2 * size], &mut spec[..size + 1], &mut scratch[..stage.fft.get_scratch_len()]);
+            transform_parts(&*stage.fft, &ir[range], size, work, &mut stage.parts);
+        }
+    }
+}
+
+/// What [`Kernel::refill`] transforms in.
+pub struct KernelScratch {
+    buf: Vec<f32>,
+    spec: Vec<Complex32>,
+    scratch: Vec<Complex32>,
 }
 
 /// The running state of one [`StageKernel`].
@@ -205,6 +256,15 @@ impl Convolver {
         self.pos = 0;
     }
 
+    /// Plays `kernel` from silence, as a new convolver for it would, without allocating; it
+    /// must have the stages of the kernel playing, which this answers.
+    pub fn restart_with(&mut self, kernel: Arc<Kernel>) -> Arc<Kernel> {
+        debug_assert!(kernel.stages.iter().zip(&self.kernel.stages).all(|(a, b)| a.parts.len() == b.parts.len()));
+        let old = std::mem::replace(&mut self.kernel, kernel);
+        self.reset();
+        old
+    }
+
     fn next_block(&mut self) {
         self.tail_out.fill(0.0);
         for (stage, k) in self.stages.iter_mut().zip(&self.kernel.stages) {
@@ -310,6 +370,42 @@ mod tests {
         let mut blocks = x.clone();
         blocks.chunks_mut(441).for_each(|c| b.process(c));
         assert_eq!(one, blocks);
+    }
+
+    /// A kernel refilled with another response, and a convolver restarted on it, give what new
+    /// ones for that response give, bit for bit.
+    #[test]
+    fn a_refilled_kernel_plays_as_a_new_one() {
+        for len in [100, 700, 5000, 40000] {
+            let a: Vec<f32> =
+                (0..len).map(|i| ((i * 13 % 37) as f32 / 37.0 - 0.5) / (1.0 + i as f32 / 100.0)).collect();
+            let b: Vec<f32> = a.iter().enumerate().map(|(i, h)| h * 0.7 + (i % 5) as f32 * 1e-3).collect();
+            let x: Vec<f32> = (0..len + 3000).map(|i| (i * 17 % 41) as f32 / 41.0 - 0.5).collect();
+            let mut spare = Kernel::new(&a);
+            let mut scratch = spare.scratch();
+            Arc::get_mut(&mut spare).unwrap().refill(&b, &mut scratch);
+            let fresh = Kernel::new(&b);
+            assert_eq!(spare.head, fresh.head);
+            for (s, f) in spare.stages.iter().zip(&fresh.stages) {
+                assert!(
+                    s.parts
+                        .iter()
+                        .zip(&f.parts)
+                        .all(|(s, f)| s.re.to_bits() == f.re.to_bits() && s.im.to_bits() == f.im.to_bits())
+                );
+            }
+            let mut played = Convolver::new(&a);
+            played.process(&mut x.clone());
+            played.restart_with(spare);
+            let mut got = x.clone();
+            played.process(&mut got);
+            let mut want = x.clone();
+            Convolver::with_kernel(fresh).process(&mut want);
+            assert_eq!(
+                got.iter().map(|s| s.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|s| s.to_bits()).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
