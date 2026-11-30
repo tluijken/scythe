@@ -202,6 +202,12 @@ pub trait Effect: Send {
         false
     }
 
+    /// How many frames behind the block the effect reads its envelopes, so that automation
+    /// lines up with the audio it delays: ReaFIR's latency, which REAPER compensates there.
+    fn automation_lag(&self) -> usize {
+        0
+    }
+
     /// What a JSFX's `@serialize` writes, stored by REAPER as `<JS_SER` beside the effect.
     fn save_serialized(&mut self) -> Option<Vec<f64>> {
         None
@@ -519,6 +525,7 @@ pub enum FxStatus {
 /// When in a block of `n` frames from `t` the effect reads `envelope`.
 fn automation_time(fx: &dyn Effect, envelope: &scythe_core::Envelope, t: f64, n: usize, sample_rate: u32) -> f64 {
     let sr = sample_rate as f64;
+    let t = t - fx.automation_lag() as f64 / sr;
     if fx.automates_at_block_end() {
         return t + n.saturating_sub(1) as f64 / sr;
     }

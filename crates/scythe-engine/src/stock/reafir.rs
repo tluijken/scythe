@@ -17,11 +17,9 @@
 //! other FFT sizes within 3e-4. Minimum-phase processing and the gate, compressor, subtract
 //! and convolve modes are refused, so REAPER's own binary runs them when it is installed.
 
-use std::sync::Arc;
-
 use super::param;
 use crate::clap_host::ParamInfo;
-use crate::convolve::{Convolver, Kernel, KernelScratch};
+use crate::convolve::{Convolver, Kernel};
 use crate::fx::{Effect, ProcessContext};
 
 const MAGIC: u32 = 0x129c;
@@ -136,12 +134,9 @@ pub struct Fir {
     filters: [Convolver; 2],
     /// The filter before the output gain.
     response: Vec<f32>,
-    /// `response` times the gain, and a kernel for it that no filter plays: a gain change,
-    /// which automation makes on the audio thread, fills them in and swaps the kernel in
-    /// without allocating.
-    scaled: Vec<f32>,
-    spare: Arc<Kernel>,
-    scratch: KernelScratch,
+    /// The gain the last block ended on. REAPER applies the gain after the filter, which keeps
+    /// running, and glides from this to a new gain across the next block.
+    applied: f32,
 }
 
 impl Fir {
@@ -158,32 +153,14 @@ impl Fir {
             return Err(format!("unsupported ReaFIR FFT size {}", state.fft));
         }
         let response = impulse_response(&state.points, state.fft, sample_rate);
-        let scaled: Vec<f32> = response.iter().map(|h| h * state.gain).collect();
-        let spare = Kernel::new(&scaled);
         Ok(Self {
             chunk: chunk.to_vec(),
-            filters: filters(&scaled),
-            scratch: spare.scratch(),
-            spare,
-            scaled,
+            filters: filters(&response),
             response,
+            applied: state.gain,
             state,
             sample_rate,
         })
-    }
-
-    /// Plays the filter for the response and gain from silence, as a new one would.
-    fn rebuild(&mut self) {
-        for (s, h) in self.scaled.iter_mut().zip(&self.response) {
-            *s = h * self.state.gain;
-        }
-        match Arc::get_mut(&mut self.spare) {
-            Some(spare) => spare.refill(&self.scaled, &mut self.scratch),
-            None => self.spare = Kernel::new(&self.scaled),
-        }
-        let [left, right] = &mut self.filters;
-        left.restart_with(self.spare.clone());
-        self.spare = right.restart_with(self.spare.clone());
     }
 }
 
@@ -224,7 +201,10 @@ impl Fir {
         }
         self.state.points = points;
         self.response = impulse_response(&self.state.points, self.state.fft, self.sample_rate);
-        self.rebuild();
+        let kernel = Kernel::new(&self.response);
+        let [left, right] = &mut self.filters;
+        left.restart_with(kernel.clone());
+        right.restart_with(kernel);
     }
 
     /// The curve the filter is built from, in dB at each of `freqs`, before the output gain.
@@ -256,7 +236,6 @@ impl Effect for Fir {
     fn set_param(&mut self, id: u32, value: f64) {
         if id == 4 {
             self.state.gain = if value <= -59.9 { 0.0 } else { 10f64.powf(value.min(6.0) / 20.0) as f32 };
-            self.rebuild();
         }
     }
 
@@ -265,8 +244,15 @@ impl Effect for Fir {
             return false;
         }
         self.state.gain = (v.clamp(0.0, 1.0) * 2.0) as f32;
-        self.rebuild();
         true
+    }
+
+    fn automates_at_first_point(&self) -> bool {
+        true
+    }
+
+    fn automation_lag(&self) -> usize {
+        self.state.fft / 2
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
@@ -288,10 +274,26 @@ impl Effect for Fir {
         let [fl, fr] = &mut self.filters;
         fl.process(left);
         fr.process(right);
+        let (from, to) = (self.applied as f64, self.state.gain as f64);
+        self.applied = self.state.gain;
+        if from == to {
+            if to != 1.0 {
+                let g = to as f32;
+                left.iter_mut().chain(right.iter_mut()).for_each(|s| *s *= g);
+            }
+            return;
+        }
+        let n = left.len() as f64;
+        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            let g = (from + (to - from) * (i + 1) as f64 / n) as f32;
+            *l *= g;
+            *r *= g;
+        }
     }
 
     fn reset(&mut self) {
         self.filters.iter_mut().for_each(Convolver::reset);
+        self.applied = self.state.gain;
     }
 }
 
@@ -360,28 +362,38 @@ mod tests {
         assert_eq!(back.state.gain, 1.0);
     }
 
-    /// A gain change plays what a filter built anew for it plays, bit for bit.
+    /// A gain change keeps the filter running and glides to the new gain across the next
+    /// block, then holds it.
     #[test]
-    fn a_gain_change_plays_as_a_new_filter() {
+    fn a_gain_change_glides_after_the_running_filter() {
         let points = [(200.0, 0.0), (1000.0, -6.0), (4000.0, -12.0)];
         let mut fir = Fir::from_reafir(&chunk(&points, 4096, 0), 48000).unwrap();
+        let mut plain = Fir::from_reafir(&chunk(&points, 4096, 0), 48000).unwrap();
         let ctx = crate::stock::testing::context();
-        let x: Vec<f32> = (0..9000).map(|i| ((i * 13 % 41) as f32 / 41.0 - 0.5) * 0.8).collect();
-        let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
-        let (mut l, mut r) = (x.clone(), x.clone());
-        fir.process(&mut l, &mut r, &ctx);
+        let x: Vec<f32> = (0..512).map(|i| ((i * 13 % 41) as f32 / 41.0 - 0.5) * 0.8).collect();
+        let mut from = 1.0f64;
         for db in [-6.0, 3.0, -60.0, 0.0] {
             fir.set_param(4, db);
-            let (mut l, mut r) = (x.clone(), x.iter().map(|s| -s).collect::<Vec<_>>());
-            let mut want = filters(&fir.scaled.clone());
-            let (mut wl, mut wr) = (l.clone(), r.clone());
-            want[0].process(&mut wl);
-            want[1].process(&mut wr);
-            let response = impulse_response(&points, 4096, 48000);
-            let gain = if db <= -59.9 { 0.0 } else { 10f64.powf(db / 20.0) as f32 };
-            assert_eq!(bits(&fir.scaled), bits(&response.iter().map(|h| h * gain).collect::<Vec<_>>()));
-            fir.process(&mut l, &mut r, &ctx);
-            assert_eq!((bits(&l), bits(&r)), (bits(&wl), bits(&wr)), "{db} dB");
+            let to = fir.state.gain as f64;
+            for block in 0..2 {
+                let (mut l, mut r) = (x.clone(), x.iter().map(|s| -s).collect::<Vec<_>>());
+                let (mut pl, mut pr) = (l.clone(), r.clone());
+                fir.process(&mut l, &mut r, &ctx);
+                plain.process(&mut pl, &mut pr, &ctx);
+                for i in 0..x.len() {
+                    let g = if block == 0 {
+                        (from + (to - from) * (i + 1) as f64 / x.len() as f64) as f32
+                    } else {
+                        to as f32
+                    };
+                    assert_eq!(
+                        (l[i].to_bits(), r[i].to_bits()),
+                        ((pl[i] * g).to_bits(), (pr[i] * g).to_bits()),
+                        "{db} dB, block {block}, frame {i}"
+                    );
+                }
+            }
+            from = to;
         }
     }
 
