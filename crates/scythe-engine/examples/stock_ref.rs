@@ -295,6 +295,12 @@ for line in io.lines(os.getenv("LIST")) do
         local k, v = item:match("^([^=]+)=(.*)$")
         if k == "chunk" then set_vst_data(tr, v)
         elseif k == "full" then set_vst_full(tr, v)
+        elseif k:sub(1, 1) == "e" then
+          local env = reaper.GetFXEnvelope(tr, fx, tonumber(k:sub(2)), true)
+          for t, val, shape in v:gmatch("([^:,]+):([^:,]+):([^:,]+)") do
+            reaper.InsertEnvelopePoint(env, tonumber(t), tonumber(val), tonumber(shape), 0, false, true)
+          end
+          reaper.Envelope_SortPoints(env)
         else reaper.TrackFX_SetParam(tr, fx, tonumber(k:sub(2)), tonumber(v)) end
       end
       reaper.GetSetProjectInfo_String(0, "RENDER_FILE", dir, true)
@@ -644,6 +650,12 @@ fn cases() -> Vec<String> {
         let spec = format!("full={}", reafir_state(points, fft, 0, gain));
         add(&format!("fir_{name}"), fir, "main", &spec);
         add(&format!("fir_imp_{name}"), fir, "imp", &spec);
+    }
+    // Output gain automated: a linear ramp down and back up, and a single square step. The
+    // normalized value is half the linear gain.
+    for (name, env) in [("ramp", "0:0.5:0 0.5:0.125:0 1:0.5:0"), ("step", "0:0.5:1 0.5:0.25:1")] {
+        let env = env.replace(' ', ",");
+        add(&format!("fir_env_{name}"), fir, "main", &format!("full={} e4={env}", reafir_state(lines, 4096, 0, 1.0)));
     }
     c
 }
