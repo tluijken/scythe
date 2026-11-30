@@ -169,11 +169,6 @@ pub trait Effect: Send {
         (2, 2)
     }
 
-    /// The longest block the effect takes at once; longer ones reach it in pieces.
-    fn max_block(&self) -> Option<usize> {
-        None
-    }
-
     /// Pins in the plugin's own bus arrangements, for plugins a host sets up for the track's
     /// width (VST 3).
     fn default_pins(&self) -> Option<(usize, usize)> {
@@ -580,8 +575,6 @@ pub struct FxInstance {
     pub midi_buses: bool,
     /// Audio input and output pins.
     pub pins: (usize, usize),
-    /// [`Effect::max_block`].
-    max_block: usize,
     /// What the effect's editor reads while it is open.
     pub probe: Arc<FxProbe>,
     /// How far a rig stage is switched in, 0-1 (`f32` bits; NaN until a chain first holds
@@ -622,7 +615,6 @@ impl FxInstance {
             audio: fx.processes_audio(),
             midi_buses: fx.midi_buses(),
             pins: fx.pins(),
-            max_block: fx.max_block().unwrap_or(usize::MAX),
             effect: Mutex::new(fx),
             mods: Default::default(),
             stage_level: std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()),
@@ -755,9 +747,7 @@ impl FxInstance {
         if probing {
             self.tap_pins(Side::Pre, bufs, range.clone(), ctx.sample_rate);
         }
-        in_pieces(range.len(), self.max_block, ctx, |piece, ctx| {
-            fx.process_pins(bufs, range.start + piece.start..range.start + piece.end, ctx);
-        });
+        fx.process_pins(bufs, range.clone(), ctx);
         if probing {
             self.tap_pins(Side::Post, bufs, range, ctx.sample_rate);
         }
@@ -804,34 +794,11 @@ impl FxInstance {
         if probing {
             self.probe.tap(Side::Pre, left, right, ctx.sample_rate);
         }
-        in_pieces(left.len(), self.max_block, ctx, |piece, ctx| {
-            fx.process(&mut left[piece.clone()], &mut right[piece], ctx);
-        });
+        fx.process(left, right, ctx);
         if probing {
             self.probe.tap(Side::Post, left, right, ctx.sample_rate);
         }
         true
-    }
-}
-
-/// Runs `f` on pieces of at most `max` frames of a block of `n`, each with the context of
-/// its first frame.
-fn in_pieces(n: usize, max: usize, ctx: &ProcessContext, mut f: impl FnMut(std::ops::Range<usize>, &ProcessContext)) {
-    if n <= max {
-        return f(0..n, ctx);
-    }
-    let mut at = 0;
-    while at < n {
-        let len = max.min(n - at);
-        let piece = ProcessContext {
-            position: ctx.position + at as i64,
-            live: if at == 0 { ctx.live } else { &[] },
-            aux: ctx.aux.map(|(a, b)| (&a[at..at + len], &b[at..at + len])),
-            midi_from: ctx.midi_from + at,
-            ..*ctx
-        };
-        f(at..at + len, &piece);
-        at += len;
     }
 }
 
@@ -1553,7 +1520,7 @@ impl FxRegistry {
                         module,
                         &info,
                         self.sample_rate as f64,
-                        crate::render::RenderScratch::PLUGIN_BLOCK,
+                        crate::render::RenderScratch::MAX_BLOCK,
                         channels,
                         state.as_ref().map(|s| &s.chunk[..]),
                     )?;
@@ -1587,7 +1554,7 @@ impl FxRegistry {
                     return Err(format!("{file} is not a VST 2 plugin for this system"));
                 }
                 let mut plugin =
-                    Vst2Plugin::load(&path, self.sample_rate as f32, crate::render::RenderScratch::PLUGIN_BLOCK as i32)
+                    Vst2Plugin::load(&path, self.sample_rate as f32, crate::render::RenderScratch::MAX_BLOCK as i32)
                         .map_err(|e| e.to_string())?;
                 if let Some(state) = state {
                     plugin.set_chunk(&state.chunk);
@@ -1629,7 +1596,7 @@ impl FxRegistry {
                 let mut plugin = crate::lv2::Lv2Plugin::new(
                     &info,
                     self.sample_rate as f64,
-                    crate::render::RenderScratch::PLUGIN_BLOCK,
+                    crate::render::RenderScratch::MAX_BLOCK,
                 )?;
                 // `P symbol value symbol value …` holds the input controls.
                 if let Some(values) = plugin_chunk.find_line("P") {
@@ -1657,7 +1624,7 @@ impl FxRegistry {
                     lib,
                     &id,
                     self.sample_rate as f64,
-                    crate::render::RenderScratch::PLUGIN_BLOCK as u32,
+                    crate::render::RenderScratch::MAX_BLOCK as u32,
                     clap_state(plugin_chunk).as_deref(),
                 )
                 .map_err(|e| e.to_string())?;
@@ -2236,10 +2203,6 @@ struct ClapEffect {
 }
 
 impl Effect for ClapEffect {
-    fn max_block(&self) -> Option<usize> {
-        Some(crate::render::RenderScratch::PLUGIN_BLOCK)
-    }
-
     fn programs(&mut self) -> Vec<String> {
         self.presets.get_or_insert_with(|| self.plugin.presets()).iter().map(|p| p.name.clone()).collect()
     }
@@ -2620,10 +2583,6 @@ impl Vst3Effect {
 }
 
 impl Effect for Vst3Effect {
-    fn max_block(&self) -> Option<usize> {
-        Some(crate::render::RenderScratch::PLUGIN_BLOCK)
-    }
-
     fn automates_at_block_end(&self) -> bool {
         true
     }
@@ -2712,10 +2671,6 @@ impl Lv2Effect {
 }
 
 impl Effect for Lv2Effect {
-    fn max_block(&self) -> Option<usize> {
-        Some(crate::render::RenderScratch::PLUGIN_BLOCK)
-    }
-
     fn automates_at_first_point(&self) -> bool {
         true
     }
@@ -2736,8 +2691,8 @@ impl Effect for Lv2Effect {
         self.scratch_midi = events;
         ctx.block_long(left.len(), &mut self.long);
         for (l, r) in left
-            .chunks_mut(crate::render::RenderScratch::PLUGIN_BLOCK)
-            .zip(right.chunks_mut(crate::render::RenderScratch::PLUGIN_BLOCK))
+            .chunks_mut(crate::render::RenderScratch::MAX_BLOCK)
+            .zip(right.chunks_mut(crate::render::RenderScratch::MAX_BLOCK))
         {
             self.plugin.process(l, r, &self.midi, &self.long);
         }
@@ -2807,7 +2762,7 @@ impl Vst2Effect {
     }
 
     fn new(plugin: Vst2Plugin) -> Self {
-        let n = crate::render::RenderScratch::PLUGIN_BLOCK;
+        let n = crate::render::RenderScratch::MAX_BLOCK;
         let inputs = (0..plugin.num_inputs()).map(|_| vec![0.0; n]).collect();
         let outputs = (0..plugin.num_outputs()).map(|_| vec![0.0; n]).collect();
         Self { plugin, inputs, outputs, midi: Vec::with_capacity(512), long: Vec::new() }
@@ -2815,10 +2770,6 @@ impl Vst2Effect {
 }
 
 impl Effect for Vst2Effect {
-    fn max_block(&self) -> Option<usize> {
-        Some(crate::render::RenderScratch::PLUGIN_BLOCK)
-    }
-
     fn save_state(&mut self) -> Option<Vec<u8>> {
         self.plugin.programs_are_chunks().then(|| self.plugin.chunk())
     }
@@ -2848,7 +2799,7 @@ impl Effect for Vst2Effect {
     }
 
     fn process_pins(&mut self, bufs: &mut [Vec<f32>], range: std::ops::Range<usize>, ctx: &ProcessContext) {
-        let n = range.len().min(crate::render::RenderScratch::PLUGIN_BLOCK);
+        let n = range.len().min(crate::render::RenderScratch::MAX_BLOCK);
         if self.pins().0 <= 2 && self.pins().1 <= 2 {
             if let [l, r, ..] = bufs {
                 self.process(&mut l[range.clone()], &mut r[range], ctx);
@@ -2888,7 +2839,7 @@ impl Effect for Vst2Effect {
     }
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], ctx: &ProcessContext) {
-        let n = left.len().min(crate::render::RenderScratch::PLUGIN_BLOCK);
+        let n = left.len().min(crate::render::RenderScratch::MAX_BLOCK);
         self.queue_midi(n, ctx);
         ctx.block_long(n, &mut self.long);
         if !self.midi.is_empty() || !self.long.is_empty() {
@@ -3354,45 +3305,5 @@ mod clap_range_tests {
         let bare = without_state(&slot);
         assert!(slot_plugin(&bare).unwrap().chunks("STATE").next().is_none());
         assert_eq!(clap_id(&bare).as_deref(), Some("org.scythe.test-gain"));
-    }
-}
-
-#[cfg(test)]
-mod piece_tests {
-    use super::*;
-
-    struct Recorder(Arc<Mutex<Vec<(usize, i64, usize)>>>);
-
-    impl Effect for Recorder {
-        fn max_block(&self) -> Option<usize> {
-            Some(crate::render::RenderScratch::PLUGIN_BLOCK)
-        }
-
-        fn process(&mut self, left: &mut [f32], _: &mut [f32], ctx: &ProcessContext) {
-            self.0.lock().unwrap().push((left.len(), ctx.position, ctx.midi_from));
-        }
-    }
-
-    #[test]
-    fn effects_get_blocks_no_longer_than_they_take() {
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let fx = FxInstance::new(Box::new(Recorder(calls.clone())));
-        let n = crate::render::RenderScratch::PLUGIN_BLOCK;
-        let (mut l, mut r) = (vec![0.0; 2 * n + 5], vec![0.0; 2 * n + 5]);
-        let ctx = ProcessContext {
-            sample_rate: 48_000,
-            position: 100,
-            playing: true,
-            notes: None,
-            live: &[],
-            live_channel: None,
-            aux: None,
-            bpm: 120.0,
-            midi: None,
-            midi_from: 0,
-        };
-        fx.process(&mut l, &mut r, &ctx);
-        let at = |k: usize| 100 + (k * n) as i64;
-        assert_eq!(*calls.lock().unwrap(), [(n, at(0), 0), (n, at(1), n), (5, at(2), 2 * n)]);
     }
 }
