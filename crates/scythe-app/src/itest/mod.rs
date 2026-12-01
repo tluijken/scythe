@@ -174,6 +174,18 @@ impl TestApp {
         self.frames(2);
     }
 
+    /// Whether every waveform the project draws is computed, which the media threads do after
+    /// its audio is read.
+    pub fn waveforms_ready(&self) -> bool {
+        let app = self.h.state();
+        app.project.tracks.iter().flat_map(|track| track.items.iter()).flat_map(|item| &item.takes).all(
+            |take| match app.media(take) {
+                Some(scythe_engine::MediaState::Ready(media)) => media.peaks_ready().is_some(),
+                _ => true,
+            },
+        )
+    }
+
     /// Clicks the widget AccessKit knows by exactly `label` and draws the result. The widget
     /// may need a few frames to appear: what the last action asked for can come from the engine
     /// or a worker thread, which a loaded machine answers late.

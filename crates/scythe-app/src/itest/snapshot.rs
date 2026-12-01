@@ -21,6 +21,7 @@ fn options() -> egui_kittest::SnapshotOptions {
 /// The live fixture, its view settled.
 fn settled(name: &str) -> Option<TestApp> {
     let mut t = TestApp::live(name);
+    t.until("waveforms", 30.0, |t| t.waveforms_ready());
     t.h.remove_cursor();
     t.frames(4);
     renders(&mut t).then_some(t)
