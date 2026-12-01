@@ -69,6 +69,7 @@
 41644	Track: Unfreeze tracks (restore previously saved items and FX)
 40392	Track: Save tracks as track template...
 40078	View: Toggle mixer visible
+41046	Toggle show master tempo envelope
 1157	Options: Toggle snapping
 1012	View: Zoom in horizontal
 1011	View: Zoom out horizontal

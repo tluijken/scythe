@@ -1,6 +1,6 @@
 //! The action registry: every action Scythe has, by REAPER command id where REAPER has the same
 //! action (named as REAPER's action list names it) or by a Scythe named command
-//! (`_SCYTHE_SETLIST_NEXT`),             session.change_view(|p| {lus the custom actions and scripts of `reaper-kb.ini`. Keyboard
+//! (`_SCYTHE_SETLIST_NEXT`), plus the custom actions and scripts of `reaper-kb.ini`. Keyboard
 //! shortcuts, the action list, toolbars, mouse modifiers, control surfaces, MIDI/OSC learn,
 //! marker actions and ReaScript's `Main_OnCommand` all run actions through it.
 //!
@@ -162,7 +162,7 @@ const FIXED: &[(&str, &str, Runs)] = &[
     // View.
     ("40078", "View: Toggle mixer visible", W),
     ("_SCYTHE_TOGGLE_ENVELOPE_LANES", "View: Toggle envelope lanes", W),
-    ("41046", "Track: Toggle show master tempo envelope", W),
+    ("41046", "Toggle show master tempo envelope", W),
     // Automation.
     ("40876", "Global automation override: No override (set automation modes per track)", S),
     ("40878", "Global automation override: All automation in trim/read mode", S),

@@ -67,7 +67,7 @@ pub struct ViewState {
     /// The monitor mixes page replaces the arrange view and mixer.
     pub monitor_page: bool,
     /// The tempo map shows as a lane at the top of the arrange view, over every track, as
-    /// REAPER shows the master's tempo envelope ("Track: Toggle show master tempo envelope").
+    /// REAPER shows the master's tempo envelope ("Toggle show master tempo envelope").
     pub tempo_envelope: bool,
     pub monitor_wizard: Option<crate::ui::monitor::Wizard>,
     pub cue_dialog: Option<crate::ui::monitor::Wizard>,

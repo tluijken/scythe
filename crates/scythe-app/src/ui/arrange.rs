@@ -19,7 +19,7 @@ const RULER_H: f32 = 52.0;
 /// Track header layout needs this much height for its button row.
 const FULL_ROW_H: f32 = 56.0;
 const ROW_GAP: f32 = 4.0;
-/// Height of the tempo map's lane at the top ("Track: Toggle show master tempo envelope").
+/// Height of the tempo map's lane at the top ("Toggle show master tempo envelope").
 const TEMPO_ROW_H: f32 = 72.0;
 /// Height of a track inside a folder set to small.
 const SMALL_ROW_H: f32 = 26.0;
