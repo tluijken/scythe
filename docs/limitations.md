@@ -312,9 +312,8 @@ measured.
   hosts REAPER's own Linux binaries when they are on the VST path, otherwise the slots pass
   audio through): ReaPitch (its default algorithm is the project's, élastique), ReaTune,
   ReaVocode, ReaVoice, ReaSynDr (its snare's noise differs between REAPER's own renders, so it
-  cannot null), ReaSurround/ReaSurroundPan and ReaCast (streaming the mix to a SHOUTcast
-  server).
-- Network stock plugins (ScyStream, ScyNINJAM) only use the network in the live
+  cannot null) and ReaSurround/ReaSurroundPan.
+- Network stock plugins (ScyStream, ScyNINJAM, ScyCast) only use the network in the live
   engine: in offline renders a sender passes its input through and a receiver adds nothing,
   where REAPER streams during renders too. ScyStream plays a stream of another sample rate at
   the project's rate, and its receiver's buffering (a block plus 1024 frames, catching up past
@@ -323,8 +322,10 @@ measured.
   uploads each interval once it ends rather than while it records, has one stereo local
   channel, plays every remote channel at unity in the centre (REAPER's window showed -12 dB for
   a new one), and its metronome click is its own sound; there is no chat, session archive or
-  server list. ScyNINJAM
-  encodes with `oggenc` (as renders do), so its intervals are not REAPER's bytes.
+  server list. ScyCast and
+  ScyNINJAM encode with `lame` and `oggenc` (as renders do), so their streams are not REAPER's
+  bytes; ScyCast speaks SHOUTcast 1 only, as ReaCast does, and has no window for its text
+  fields yet.
 - The master play-rate envelope (`MASTERPLAYSPEEDENV`) is kept but not applied; REAPER evaluates
   it per block. FX parameter envelopes are not retimed by the project play rate or by tempo
   edits. Resampled stretch markers at play rates other than 1 and sloped markers do not null

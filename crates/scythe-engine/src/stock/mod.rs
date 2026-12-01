@@ -4,6 +4,7 @@
 
 pub mod ninjam;
 pub(crate) mod params;
+pub mod reacast;
 pub mod reacomp;
 pub mod reacontrolmidi;
 pub mod reafir;
@@ -221,6 +222,15 @@ pub static PLUGINS: &[StockPlugin] = &[
         "56535472656E6A7265616E696E6A616D",
         "NINJAM client",
         |chunk, cx| Ok(Box::new(reaninjam::Ninjam::new(chunk, cx.sample_rate, cx.hardware.is_some())))
+    ),
+    stock!(
+        "ReaCast",
+        "ScyCast",
+        "reacast.vst.so",
+        1919246691,
+        "56535472656163726561636173740000",
+        "SHOUTcast stream",
+        |chunk, cx| boxed(reacast::Cast::new(chunk, cx.sample_rate, cx.hardware.is_some()), "ScyCast")
     ),
 ];
 

@@ -238,7 +238,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   | ScyLimit | ReaLimit | ScyControlMIDI | ReaControlMIDI |
   | ScyDelay | ReaDelay | ScyFir | ReaFIR |
   | ScyInsert | ReaInsert | ScyStream | ReaStream |
-  | ScyNINJAM | ReaNINJAM | | |
+  | ScyNINJAM | ReaNINJAM | ScyCast | ReaCast |
 
   ScyEQ, ScyVerb, ScySampler and ScyDelay settings stored in projects play through built-in equivalents (the sampler receives the track's MIDI, live input
   and MIDI an earlier effect sends; musical delay lengths follow the tempo map), as do the
@@ -267,10 +267,12 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   another computer either way. ScyNINJAM (ReaNINJAM) joins a NINJAM jam server: it logs in with
   the protocol's password proof, uploads the track an interval at a time as Ogg Vorbis and plays
   the other users' intervals one interval later on the interval grid with a metronome; it
-  passes audio through until connected and connects only when asked, as REAPER does. Both
-  read and write REAPER's state, keep their sockets and encoders on threads of their own (the
-  audio thread only hands samples over lock-free rings), and touch the network only in the
-  live engine and only when the project's settings or a connect say so.
+  passes audio through until connected and connects only when asked, as REAPER does. ScyCast
+  (ReaCast) streams the track as constant-bitrate MP3 to a SHOUTcast server with REAPER's login,
+  `icy-` headers and title updates, passing the audio through. All three read and write
+  REAPER's state, keep their sockets and encoders on threads of their own (the audio thread
+  only hands samples over lock-free rings), and touch the network only in the live engine and
+  only when the project's settings (enabled, broadcast) or a connect say so.
 - **Built-ins**: The same effects are offered as built-ins in the plugin browser (equalizer, gate,
   compressor, delay, convolution reverb, limiter, multiband compressor) with editable parameters
   (the inspector's parameter rows, `fx.params` and `fx.set_param`), and are saved in REAPER's own
