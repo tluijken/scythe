@@ -240,7 +240,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   | ScyInsert | ReaInsert | ScyStream | ReaStream |
   | ScyNINJAM | ReaNINJAM | ScyCast | ReaCast |
   | ScyTune | ReaTune | ScyPitch | ReaPitch |
-  | ScyVoice | ReaVoice | | |
+  | ScyVoice | ReaVoice | ScySynDr | ReaSynDr |
 
   ScyEQ, ScyVerb, ScySampler and ScyDelay settings stored in projects play through built-in equivalents (the sampler receives the track's MIDI, live input
   and MIDI an earlier effect sends; musical delay lengths follow the tempo map), as do the
@@ -260,7 +260,9 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   linear-phase FIR of the FFT size; built-in "FFT EQ"), ScyVerb's echo generator and reverse
   modules, and ScyInsert ("Hardware insert": sends to two device outputs, plays two device inputs
   back, its delay compensation reported as latency and measured by a ping through the cable;
-  silent in offline renders as in REAPER without a device). Settings an emulation does not cover
+  silent in offline renders as in REAPER without a device). ScySynDr plays ReaSynDr's four
+  fixed drums (kick, snare, tom and hat on keys 0-3 of every 16, one-shot and overlapping, the
+  velocity as gain, Multiout putting each drum on its own output). Settings an emulation does not cover
   (ScyFir's dynamics modes, other ScyVerb modules) run in REAPER's own binary when it is on the
   VST path.
 - **Network stock effects**: ScyStream (ReaStream) sends a track's audio (up to 8 channels) and

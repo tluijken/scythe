@@ -308,10 +308,11 @@ measured.
   minimum-phase processing are not emulated. ReaVerb's jittered echoes and reverb generator
   follow REAPER's own random sequence, and its filter, normalise and channel tool modules are
   not decoded. ReaInsert's ping-detected delay takes effect when the chain is next rebuilt (an
-  edit or reload), and the ping is a -6 dB click detected above -20 dB. Not emulated (Scythe
+  edit or reload), and the ping is a -6 dB click detected above -20 dB. ReaSynDr's snare and
+  hat carry white noise (a tenth and a thousandth of the hit) that differs between REAPER's own
+  renders; Scythe's has the same level and spectrum but cannot null. Not emulated (Scythe
   hosts REAPER's own Linux binaries when they are on the VST path, otherwise the slots pass
-  audio through): ReaVocode, ReaSynDr (its snare's noise differs between REAPER's own renders, so it
-  cannot null) and ReaSurround/ReaSurroundPan.
+  audio through): ReaVocode and ReaSurround/ReaSurroundPan.
 - Network stock plugins (ScyStream, ScyNINJAM, ScyCast) only use the network in the live
   engine: in offline renders a sender passes its input through and a receiver adds nothing,
   where REAPER streams during renders too. ScyStream plays a stream of another sample rate at

@@ -242,7 +242,31 @@ fn note_grids() -> Vec<(&'static str, Notes, RawEvents)> {
             ],
             vec![],
         ),
+        ("drums", drum_notes(&[0, 1, 2, 3]), vec![]),
+        ("drum0", drum_notes(&[0]), vec![]),
+        ("drum1", drum_notes(&[1]), vec![]),
+        ("drum2", drum_notes(&[2]), vec![]),
+        ("drum3", drum_notes(&[3]), vec![]),
     ]
+}
+
+/// ReaSynDr hits on drum keys `drums` (0-3) in several octaves: velocities from 1 to 127,
+/// overlapping and retriggered hits, a short note and a silent key between them.
+fn drum_notes(drums: &[u8]) -> Notes {
+    let mut notes = Vec::new();
+    for (i, &d) in drums.iter().enumerate() {
+        let at = i as u32 * 2200;
+        notes.extend([
+            (at, 480, d, 127),
+            (at + 400, 20, d + 16, 64),
+            (at + 410, 480, d + 48, 100),
+            (at + 900, 480, d + 112, 1),
+            (at + 1300, 480, d + 4, 127),
+            (at + 1500, 300, d + 32, 90),
+            (at + 1503, 300, d, 30),
+        ]);
+    }
+    notes
 }
 
 /// A five-second project with one MIDI item holding `notes`.
@@ -712,6 +736,13 @@ fn cases() -> Vec<String> {
         add(&format!("synth_grid_{name}"), "ReaSynth", "notes", spec);
     }
     add("synth_bend", "ReaSynth", "bend", "");
+    // ReaSynDr: each drum alone (the snare and hat carry noise), all of them, and Multiout,
+    // which leaves the kick on the left and the snare on the right of a stereo track.
+    for (k, drum) in ["kick", "snare", "tom", "hat"].into_iter().enumerate() {
+        add(&format!("syndr_{drum}"), "ReaSynDr", &format!("drum{k}"), "");
+    }
+    add("syndr_all", "ReaSynDr", "drums", "");
+    add("syndr_multiout", "ReaSynDr", "drums", "p0=1");
     // ReaControlMIDI: what reaches the MIDI probe after it.
     for (name, spec) in [
         ("base", ""),
