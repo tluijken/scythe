@@ -216,6 +216,163 @@ fn template(dir: &Path, name: &str, seconds: usize, sidechain: bool) -> String {
     t
 }
 
+/// Three seconds of `channels` channels, each a tone of its own whose level steps, with a click
+/// on every channel at 0.5 s.
+fn multichannel(channels: usize) -> Vec<Vec<f32>> {
+    (0..3 * SR)
+        .map(|i| {
+            let t = i as f64 / SR as f64;
+            (0..channels)
+                .map(|c| {
+                    let level = if ((t * 2.0 + c as f64 * 0.3) as usize).is_multiple_of(2) { 0.3 } else { 0.1 };
+                    let click = if i == SR / 2 { 0.4 } else { 0.0 };
+                    (level * (2.0 * PI * (220.0 + 110.0 * c as f64) * t).sin() + click) as f32
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn write_multichannel(path: &Path, frames: &[Vec<f32>]) {
+    let spec = hound::WavSpec {
+        channels: frames[0].len() as u16,
+        sample_rate: SR as u32,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for f in frames {
+        for &s in f {
+            w.write_sample(s).unwrap();
+        }
+    }
+    w.finalize().unwrap();
+}
+
+/// A ReaSurroundPan `<VST` block: inputs at (x, y) and speakers (name, x, y, flags: 4 for
+/// LFE), with the centre and side amounts, the pan law in dB and each speaker's influence.
+struct SurroundPan<'a> {
+    inputs: &'a [(f64, f64)],
+    speakers: &'a [(&'a str, f64, f64, u32)],
+    center: f64,
+    side: f64,
+    law: f64,
+    influence: &'a [f64],
+}
+
+impl SurroundPan<'_> {
+    fn block(&self) -> String {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut d = Vec::new();
+        for w in [4u32, 0, 5, 0, 0, 0, 1, 2] {
+            d.extend(w.to_le_bytes());
+        }
+        d.extend(self.center.to_le_bytes());
+        d.extend(self.side.to_le_bytes());
+        d.extend((self.inputs.len() as u32).to_le_bytes());
+        d.extend((self.speakers.len() as u32).to_le_bytes());
+        for (k, &(x, y)) in self.inputs.iter().enumerate() {
+            for v in [1.0, 0.0, x, y, 0.0, 0.0, 0.0] {
+                d.extend(f64::to_le_bytes(v));
+            }
+            d.extend(0u32.to_le_bytes());
+            let name = format!("channel {}", k + 1);
+            d.extend((name.len() as u32).to_le_bytes());
+            d.extend(name.as_bytes());
+            d.extend([0xf0, 0xf0, 0xf0, 0xff]);
+        }
+        for (k, &(name, x, y, flags)) in self.speakers.iter().enumerate() {
+            for v in [1.0, x, y, 0.0, self.influence.get(k).copied().unwrap_or(1.0)] {
+                d.extend(f64::to_le_bytes(v));
+            }
+            d.extend(flags.to_le_bytes());
+            d.extend((name.len() as u32).to_le_bytes());
+            d.extend(name.as_bytes());
+        }
+        d.extend(self.law.to_le_bytes());
+        let mut h = b"2rsr".to_vec();
+        h.extend(0xfeed_5eee_u32.to_le_bytes());
+        for n in [self.inputs.len(), self.speakers.len()] {
+            h.extend((n as u32).to_le_bytes());
+            for pin in 0..n {
+                h.extend((1u64 << pin).to_le_bytes());
+            }
+        }
+        for w in [d.len() as u32, 1, 0x0010_0000] {
+            h.extend(w.to_le_bytes());
+        }
+        let lines = |bytes: &[u8]| {
+            b64.encode(bytes)
+                .as_bytes()
+                .chunks(128)
+                .map(|c| String::from_utf8_lossy(c).into_owned())
+                .collect::<Vec<_>>()
+        };
+        let mut out = vec![
+            "<VST \"VST: ReaSurroundPan (Cockos)\" reasurround2.vst.so 0 \"\" 1920168498<56535472737232726561737572726F75> \"\""
+                .to_owned(),
+        ];
+        out.extend(lines(&h));
+        out.extend(lines(&d));
+        out.push("AAAQAAAA".into());
+        out.push(">".into());
+        out.join("\n")
+    }
+}
+
+const QUAD: &[(&str, f64, f64, u32)] = &[
+    ("left front", -1.0, 1.0, 0),
+    ("right front", 1.0, 1.0, 0),
+    ("left rear", -1.0, -1.0, 0),
+    ("right rear", 1.0, -1.0, 0),
+];
+const FIVE_ONE: &[(&str, f64, f64, u32)] = &[
+    ("left front", -1.0, 1.0, 0),
+    ("right front", 1.0, 1.0, 0),
+    ("center front", 0.0, 1.0, 0),
+    ("LFE", 0.0, 0.0, 4),
+    ("left surround", -1.0, -1.0, 0),
+    ("right surround", 1.0, -1.0, 0),
+];
+const SEVEN_ONE: &[(&str, f64, f64, u32)] = &[
+    ("left front", -1.0, 1.0, 0),
+    ("right front", 1.0, 1.0, 0),
+    ("center front", 0.0, 1.0, 0),
+    ("LFE", 0.0, 0.0, 4),
+    ("left side", -1.0, 0.0, 0),
+    ("right side", 1.0, 0.0, 0),
+    ("left rear", -1.0, -1.0, 0),
+    ("right rear", 1.0, -1.0, 0),
+];
+
+/// ReaSurroundPan states for layouts and settings REAPER sets only in its window, as block
+/// files for the runner.
+fn surround_blocks() -> Vec<(&'static str, String)> {
+    let spread: &[(f64, f64)] =
+        &[(-0.25, 0.75), (0.3, -0.8), (0.7, 0.2), (-0.9, -0.1), (0.1, 0.95), (-0.6, 0.35), (0.45, -0.45), (1.3, 0.0)];
+    let plain = SurroundPan { inputs: spread, speakers: QUAD, center: 1.0, side: 1.0, law: -3.0, influence: &[] };
+    vec![
+        ("surpan_quad.vst", plain.block()),
+        ("surpan_51.vst", SurroundPan { inputs: &spread[..6], speakers: FIVE_ONE, center: 0.4, ..plain }.block()),
+        ("surpan_71.vst", SurroundPan { speakers: SEVEN_ONE, center: 0.7, side: 0.3, law: -4.5, ..plain }.block()),
+        (
+            "surpan_51_influence.vst",
+            SurroundPan { inputs: &spread[..6], speakers: FIVE_ONE, law: -6.0, influence: &[0.6, 1.0, 0.8], ..plain }
+                .block(),
+        ),
+        ("surpan_51_law0.vst", SurroundPan { inputs: &spread[..6], speakers: FIVE_ONE, law: -1.5, ..plain }.block()),
+    ]
+}
+
+/// A project whose track, master and render have `channels` channels, playing `in_sur<n>.wav`.
+fn multichannel_template(dir: &Path, channels: usize) -> String {
+    template(dir, &format!("sur{channels}"), 3, false)
+        .replace("RENDER_FMT 0 2", &format!("RENDER_FMT 0 {channels}"))
+        .replace("  MASTER_VOLUME", &format!("  MASTER_NCH {channels} 2\n  MASTER_VOLUME"))
+        .replace("NCHAN 4", &format!("NCHAN {channels}"))
+}
+
 /// Notes for the instruments as (start tick, length, key, velocity) at 960 ticks per quarter
 /// and 120 bpm: a single long note, and a grid of chords, extremes of pitch and velocity, short
 /// and overlapping notes.
@@ -354,6 +511,27 @@ local function set_vst_state(tr, b64)
   end
   reaper.SetTrackStateChunk(tr, table.concat(out, "\n"), false)
 end
+-- Replaces the whole <VST block with the one in a file, for states whose header (pins) differs.
+local function set_vst_block(tr, file)
+  local f = io.open(dir .. "/" .. file)
+  local block = f:read("a")
+  f:close()
+  local _, c = reaper.GetTrackStateChunk(tr, "", false)
+  local lines = {}
+  for l in (c .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = l end
+  local out, skipping = {}, false
+  for _, l in ipairs(lines) do
+    if l:match("^%s*<VST") then
+      skipping = true
+      out[#out + 1] = block
+    elseif skipping then
+      if l:match("^%s*>%s*$") then skipping = false end
+    else
+      out[#out + 1] = l
+    end
+  end
+  reaper.SetTrackStateChunk(tr, table.concat(out, "\n"), false)
+end
 for line in io.lines(os.getenv("LIST")) do
   local name, fxname, tpl, spec = line:match("^([^;]+);([^;]+);([^;]+);?(.*)$")
   if name then
@@ -365,6 +543,7 @@ for line in io.lines(os.getenv("LIST")) do
       for item in spec:gmatch("%S+") do
         local k, v = item:match("^([^=]+)=(.*)$")
         if k == "chunk" then set_vst_data(tr, v)
+        elseif k == "block" then set_vst_block(tr, v)
         elseif k == "full" then set_vst_full(tr, v)
         elseif k == "state" then set_vst_state(tr, v)
         elseif k:sub(1, 1) == "e" then
@@ -743,6 +922,25 @@ fn cases() -> Vec<String> {
     }
     add("syndr_all", "ReaSynDr", "drums", "");
     add("syndr_multiout", "ReaSynDr", "drums", "p0=1");
+    // ReaSurroundPan: the layout it takes on a stereo, 5.1 and 7.1 track with its parameters
+    // set, then layouts and settings only its window sets, as whole states.
+    for (name, tpl, spec) in [
+        ("stereo", "sur2", ""),
+        ("stereo_params", "sur2", "p7=0.2 p16=0.9 p15=0.3 p24=0.2"),
+        ("stereo_delay", "sur2", "p7=0 p12=0.3 p21=0.1"),
+        ("51", "sur6", "p7=0.8 p8=0.1 p10=0.25 p16=0.35 p17=0.6 p19=0.1 p15=0.2"),
+        ("51_mute", "sur6", "p7=0.8 p8=0.9 p22=1 p28=1"),
+        ("51_solo_in", "sur6", "p7=0.8 p8=0.9 p14=1"),
+        ("51_solo_out", "sur6", "p7=0.8 p8=0.9 p29=1"),
+        ("71", "sur8", "p7=0.3 p8=0.7 p16=0.6 p17=0.45"),
+        ("quad_grid", "sur8", "block=surpan_quad.vst"),
+        ("51_center", "sur6", "block=surpan_51.vst"),
+        ("71_side_law", "sur8", "block=surpan_71.vst"),
+        ("51_influence", "sur6", "block=surpan_51_influence.vst"),
+        ("51_law", "sur6", "block=surpan_51_law0.vst"),
+    ] {
+        add(&format!("surpan_{name}"), "ReaSurroundPan", tpl, spec);
+    }
     // ReaControlMIDI: what reaches the MIDI probe after it.
     for (name, spec) in [
         ("base", ""),
@@ -883,15 +1081,16 @@ fn cases() -> Vec<String> {
     c
 }
 
-fn read(path: &Path) -> Option<Vec<(f32, f32)>> {
+/// The frames of a float WAV file; a mono file counts as two equal channels.
+fn read(path: &Path) -> Option<Vec<Vec<f32>>> {
     let mut r = hound::WavReader::open(path).ok()?;
     let ch = r.spec().channels as usize;
     let s: Vec<f32> = r.samples::<f32>().map(Result::unwrap).collect();
-    Some(s.chunks(ch).map(|c| (c[0], *c.get(1).unwrap_or(&c[0]))).collect())
+    Some(s.chunks(ch).map(|c| if ch == 1 { vec![c[0], c[0]] } else { c.to_vec() }).collect())
 }
 
-/// Scythe's render of a project REAPER saved and rendered, against REAPER's.
-fn null(rpp: &Path) -> Result<f32, String> {
+/// Scythe's render of a project REAPER saved and rendered, against REAPER's, from frame `from` on.
+fn null(rpp: &Path, from: usize) -> Result<f32, String> {
     let project = scythe_core::rpp::read_project(rpp).map_err(|e| e.to_string())?;
     let settings = RenderSettings::from_project(&project);
     let selection = scythe_core::render_settings::RenderSelection::saved(&project);
@@ -910,10 +1109,22 @@ fn null(rpp: &Path) -> Result<f32, String> {
     pool.prepare_project(&project);
     let ours_path = theirs_path.with_extension("scythe.wav");
     let finish = Finish { dither: false, noise_shape: false, ..Finish::from_settings(&settings) };
-    bounce_finished(&project, &pool, range, SR as u32, 2, Encoding::wav(BitDepth::Float32), &ours_path, finish, |_| {})
-        .map_err(|e| e.to_string())?;
+    let channels = settings.channels.max(2);
+    bounce_finished(
+        &project,
+        &pool,
+        range,
+        SR as u32,
+        channels,
+        Encoding::wav(BitDepth::Float32),
+        &ours_path,
+        finish,
+        |_| {},
+    )
+    .map_err(|e| e.to_string())?;
     let ours = read(&ours_path).ok_or("no scythe render")?;
-    Ok(ours.iter().zip(&theirs).map(|(a, b)| (a.0 - b.0).abs().max((a.1 - b.1).abs())).fold(0.0, f32::max))
+    let frames = ours.iter().zip(&theirs).skip(from);
+    Ok(frames.flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0.0, f32::max))
 }
 
 fn main() {
@@ -935,6 +1146,16 @@ fn main() {
     }
     std::fs::write(dir.join("tpl_sc.RPP"), template(&dir, "main", 5, true)).unwrap();
     std::fs::write(dir.join("tpl_voice.RPP"), voice_template(&dir)).unwrap();
+    for channels in [2, 4, 6, 8] {
+        let path = dir.join(format!("in_sur{channels}.wav"));
+        if !path.exists() {
+            write_multichannel(&path, &multichannel(channels));
+        }
+        std::fs::write(dir.join(format!("tpl_sur{channels}.RPP")), multichannel_template(&dir, channels)).unwrap();
+    }
+    for (name, block) in surround_blocks() {
+        std::fs::write(dir.join(name), block).unwrap();
+    }
     for (name, notes, raw) in note_grids() {
         std::fs::write(dir.join(format!("tpl_{name}.RPP")), midi_template(&dir, &notes, &raw)).unwrap();
     }
@@ -980,7 +1201,9 @@ fn main() {
     for case in &cases {
         let name = case.split(';').next().unwrap();
         let plugin = case.split(';').nth(1).unwrap().to_owned();
-        let result = null(&dir.join(format!("{name}.RPP")));
+        // ReaSurroundPan glides into its parameters over the first blocks after REAPER sets them.
+        let from = if plugin == "ReaSurroundPan" { 1024 } else { 0 };
+        let result = null(&dir.join(format!("{name}.RPP")), from);
         match &result {
             Ok(d) => println!("{name:<36} {d:.2e}"),
             Err(e) => println!("{name:<36} {e}"),

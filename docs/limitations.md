@@ -310,9 +310,13 @@ measured.
   not decoded. ReaInsert's ping-detected delay takes effect when the chain is next rebuilt (an
   edit or reload), and the ping is a -6 dB click detected above -20 dB. ReaSynDr's snare and
   hat carry white noise (a tenth and a thousandth of the hit) that differs between REAPER's own
-  renders; Scythe's has the same level and spectrum but cannot null. Not emulated (Scythe
+  renders; Scythe's has the same level and spectrum but cannot null. ReaSurroundPan's divergence,
+  heights (Z) and Z shape are kept but not applied, speakers off a grid of rows of equal Y pan by
+  Scythe's row rule (REAPER then uses another), centre and side percentages both under 100 % are
+  within 3e-2, and parameter changes take effect at once where REAPER glides into them over the
+  next few hundred frames. Not emulated (Scythe
   hosts REAPER's own Linux binaries when they are on the VST path, otherwise the slots pass
-  audio through): ReaVocode and ReaSurround/ReaSurroundPan.
+  audio through): ReaVocode and ReaSurround.
 - Network stock plugins (ScyStream, ScyNINJAM, ScyCast) only use the network in the live
   engine: in offline renders a sender passes its input through and a receiver adds nothing,
   where REAPER streams during renders too. ScyStream plays a stream of another sample rate at

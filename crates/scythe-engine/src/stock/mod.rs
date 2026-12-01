@@ -15,6 +15,7 @@ pub mod realimit;
 pub mod reaninjam;
 pub mod reapitch;
 pub mod reastream;
+pub mod reasurroundpan;
 pub mod reasyndr;
 pub mod reasynth;
 pub mod reatune;
@@ -191,6 +192,15 @@ pub static PLUGINS: &[StockPlugin] = &[
         "5653547265736472656173796E647200",
         "drum synth",
         |chunk, cx| boxed(reasyndr::DrumSynth::from_reasyndr(chunk, cx.sample_rate), "ScySynDr")
+    ),
+    stock!(
+        "ReaSurroundPan",
+        "ScySurroundPan",
+        "reasurround2.vst.so",
+        1920168498,
+        "56535472737232726561737572726F75",
+        "surround panner",
+        |chunk, cx| boxed(reasurroundpan::SurroundPan::from_chunk(chunk, cx.sample_rate), "ScySurroundPan")
     ),
     stock!(
         "ReaControlMIDI",
