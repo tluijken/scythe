@@ -314,9 +314,10 @@ measured.
   heights (Z) and Z shape are kept but not applied, speakers off a grid of rows of equal Y pan by
   Scythe's row rule (REAPER then uses another), centre and side percentages both under 100 % are
   within 3e-2, and parameter changes take effect at once where REAPER glides into them over the
-  next few hundred frames. Not emulated (Scythe
+  next few hundred frames. ReaSurround's diffuse, bias and angle are kept but not applied.
+  Not emulated (Scythe
   hosts REAPER's own Linux binaries when they are on the VST path, otherwise the slots pass
-  audio through): ReaVocode and ReaSurround.
+  audio through): ReaVocode.
 - Network stock plugins (ScyStream, ScyNINJAM, ScyCast) only use the network in the live
   engine: in offline renders a sender passes its input through and a receiver adds nothing,
   where REAPER streams during renders too. ScyStream plays a stream of another sample rate at

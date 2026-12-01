@@ -65,27 +65,27 @@ struct State {
     rest: Vec<u8>,
 }
 
-struct Reader<'a> {
-    data: &'a [u8],
-    at: usize,
+pub(super) struct Reader<'a> {
+    pub(super) data: &'a [u8],
+    pub(super) at: usize,
 }
 
 impl Reader<'_> {
-    fn bytes(&mut self, n: usize) -> Option<&[u8]> {
+    pub(super) fn bytes(&mut self, n: usize) -> Option<&[u8]> {
         let b = self.data.get(self.at..self.at + n)?;
         self.at += n;
         Some(b)
     }
 
-    fn word(&mut self) -> Option<u32> {
+    pub(super) fn word(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.bytes(4)?.try_into().ok()?))
     }
 
-    fn double(&mut self) -> Option<f64> {
+    pub(super) fn double(&mut self) -> Option<f64> {
         Some(f64::from_le_bytes(self.bytes(8)?.try_into().ok()?))
     }
 
-    fn text(&mut self) -> Option<Vec<u8>> {
+    pub(super) fn text(&mut self) -> Option<Vec<u8>> {
         let n = self.word()? as usize;
         Some(self.bytes(n)?.to_vec())
     }

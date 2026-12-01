@@ -262,8 +262,6 @@ struct SurroundPan<'a> {
 
 impl SurroundPan<'_> {
     fn block(&self) -> String {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD;
         let mut d = Vec::new();
         for w in [4u32, 0, 5, 0, 0, 0, 1, 2] {
             d.extend(w.to_le_bytes());
@@ -291,34 +289,40 @@ impl SurroundPan<'_> {
             d.extend(name.as_bytes());
         }
         d.extend(self.law.to_le_bytes());
-        let mut h = b"2rsr".to_vec();
-        h.extend(0xfeed_5eee_u32.to_le_bytes());
-        for n in [self.inputs.len(), self.speakers.len()] {
-            h.extend((n as u32).to_le_bytes());
-            for pin in 0..n {
-                h.extend((1u64 << pin).to_le_bytes());
-            }
-        }
-        for w in [d.len() as u32, 1, 0x0010_0000] {
-            h.extend(w.to_le_bytes());
-        }
-        let lines = |bytes: &[u8]| {
-            b64.encode(bytes)
-                .as_bytes()
-                .chunks(128)
-                .map(|c| String::from_utf8_lossy(c).into_owned())
-                .collect::<Vec<_>>()
-        };
-        let mut out = vec![
-            "<VST \"VST: ReaSurroundPan (Cockos)\" reasurround2.vst.so 0 \"\" 1920168498<56535472737232726561737572726F75> \"\""
-                .to_owned(),
-        ];
-        out.extend(lines(&h));
-        out.extend(lines(&d));
-        out.push("AAAQAAAA".into());
-        out.push(">".into());
-        out.join("\n")
+        vst_block(
+            "VST: ReaSurroundPan (Cockos)\" reasurround2.vst.so 0 \"\" 1920168498<56535472737232726561737572726F75> \"\"",
+            b"2rsr",
+            (self.inputs.len(), self.speakers.len()),
+            &d,
+        )
     }
+}
+
+/// A `<VST` block for the plugin `title` (the line's arguments after its opening quote) with id
+/// `id`, `pins` inputs and outputs on the first channels, and state `data`.
+fn vst_block(title: &str, id: &[u8; 4], pins: (usize, usize), data: &[u8]) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut h = id.to_vec();
+    h.extend(0xfeed_5eee_u32.to_le_bytes());
+    for n in [pins.0, pins.1] {
+        h.extend((n as u32).to_le_bytes());
+        for pin in 0..n {
+            h.extend((1u64 << pin).to_le_bytes());
+        }
+    }
+    for w in [data.len() as u32, 1, 0x0010_0000] {
+        h.extend(w.to_le_bytes());
+    }
+    let lines = |bytes: &[u8]| {
+        b64.encode(bytes).as_bytes().chunks(128).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>()
+    };
+    let mut out = vec![format!("<VST \"{title}")];
+    out.extend(lines(&h));
+    out.extend(lines(data));
+    out.push("AAAQAAAA".into());
+    out.push(">".into());
+    out.join("\n")
 }
 
 const QUAD: &[(&str, f64, f64, u32)] = &[
@@ -346,8 +350,51 @@ const SEVEN_ONE: &[(&str, f64, f64, u32)] = &[
     ("right rear", 1.0, -1.0, 0),
 ];
 
-/// ReaSurroundPan states for layouts and settings REAPER sets only in its window, as block
-/// files for the runner.
+/// A ReaSurround `<VST` block: inputs at (x, y, z), speakers (name, x, y, flags) with their
+/// influence, and the centre trim and room scale.
+fn reasurround_block(
+    inputs: &[(f64, f64, f64)],
+    speakers: &[(&str, f64, f64, u32)],
+    influence: &[f64],
+    trim: f64,
+    scale: [f64; 3],
+) -> String {
+    let mut d = Vec::new();
+    for w in [4u32, 5, 0, 0, 0, 0, 6, 7, 0x10000] {
+        d.extend(w.to_le_bytes());
+    }
+    for v in [trim, 0.48].iter().chain(&scale) {
+        d.extend(v.to_le_bytes());
+    }
+    d.extend((inputs.len() as u32).to_le_bytes());
+    d.extend((speakers.len() as u32).to_le_bytes());
+    for (k, &(x, y, z)) in inputs.iter().enumerate() {
+        for v in [1.0, 0.0, x, y, z, 0.0, 0.0, 0.0] {
+            d.extend(f64::to_le_bytes(v));
+        }
+        let name = format!("channel {}", k + 1);
+        d.extend(0u32.to_le_bytes());
+        d.extend((name.len() as u32).to_le_bytes());
+        d.extend(name.as_bytes());
+    }
+    for (k, &(name, x, y, flags)) in speakers.iter().enumerate() {
+        for v in [1.0, x, y, 0.0, influence.get(k).copied().unwrap_or(1.0)] {
+            d.extend(f64::to_le_bytes(v));
+        }
+        d.extend(flags.to_le_bytes());
+        d.extend((name.len() as u32).to_le_bytes());
+        d.extend(name.as_bytes());
+    }
+    vst_block(
+        "VST: ReaSurround (Cockos)\" reasurround.vst.so 0 \"\" 1920168548<56535472737264726561737572726F75> \"\"",
+        b"drsr",
+        (inputs.len(), speakers.len()),
+        &d,
+    )
+}
+
+/// ReaSurroundPan and ReaSurround states for layouts and settings REAPER sets only in their
+/// windows, as block files for the runner.
 fn surround_blocks() -> Vec<(&'static str, String)> {
     let spread: &[(f64, f64)] =
         &[(-0.25, 0.75), (0.3, -0.8), (0.7, 0.2), (-0.9, -0.1), (0.1, 0.95), (-0.6, 0.35), (0.45, -0.45), (1.3, 0.0)];
@@ -362,6 +409,40 @@ fn surround_blocks() -> Vec<(&'static str, String)> {
                 .block(),
         ),
         ("surpan_51_law0.vst", SurroundPan { inputs: &spread[..6], speakers: FIVE_ONE, law: -1.5, ..plain }.block()),
+        (
+            "sur_quad.vst",
+            reasurround_block(
+                &spread.iter().map(|&(x, y)| (x, y, 0.0)).collect::<Vec<_>>(),
+                QUAD,
+                &[0.6, 1.5, 1.0, 0.8],
+                1.0,
+                [1.0, 1.0, 1.0],
+            ),
+        ),
+        (
+            "sur_51.vst",
+            reasurround_block(
+                &[
+                    (-0.25, 0.75, 0.3),
+                    (0.3, -0.8, 0.0),
+                    (0.7, 0.2, 0.0),
+                    (-0.1, 0.9, 0.0),
+                    (0.1, 0.95, 0.5),
+                    (0.2, 0.4, 0.0),
+                ],
+                &[
+                    ("front left", -1.0, 1.0, 0),
+                    ("front right", 1.0, 1.0, 0),
+                    ("front center", 0.2, 1.0, 0),
+                    ("LFE", 0.0, 0.0, 4),
+                    ("back left", -1.0, -1.0, 0),
+                    ("back right", 1.0, -1.0, 0),
+                ],
+                &[1.0, 0.7],
+                0.4,
+                [1.2, 0.8, 1.0],
+            ),
+        ),
     ]
 }
 
@@ -941,6 +1022,19 @@ fn cases() -> Vec<String> {
     ] {
         add(&format!("surpan_{name}"), "ReaSurroundPan", tpl, spec);
     }
+    // ReaSurround: its stereo and 5.1 layouts with parameters set, then a quad and a 5.1 layout
+    // with influences, centre trim and room scale as whole states.
+    for (name, tpl, spec) in [
+        ("stereo", "sur2", ""),
+        ("stereo_params", "sur2", "p5=0.1 p6=0.5 p15=0.8 p16=0.6 p4=0.3 p24=0.2 p28=0.7"),
+        ("51", "sur6", "p5=0.3 p6=0.9 p15=0.7 p16=0.2 p8=0.5 p3=0.15"),
+        ("51_scale_z", "sur6", "p5=0.2 p6=0.8 p7=0.8 p0=0.7 p1=0.4 p2=0.5"),
+        ("51_mute_solo", "sur6", "p5=0.3 p6=0.9 p15=0.7 p16=0.6 p22=1 p43=1"),
+        ("quad", "sur8", "block=sur_quad.vst"),
+        ("51_trim", "sur6", "block=sur_51.vst"),
+    ] {
+        add(&format!("sur_{name}"), "ReaSurround", tpl, spec);
+    }
     // ReaControlMIDI: what reaches the MIDI probe after it.
     for (name, spec) in [
         ("base", ""),
@@ -1201,8 +1295,8 @@ fn main() {
     for case in &cases {
         let name = case.split(';').next().unwrap();
         let plugin = case.split(';').nth(1).unwrap().to_owned();
-        // ReaSurroundPan glides into its parameters over the first blocks after REAPER sets them.
-        let from = if plugin == "ReaSurroundPan" { 1024 } else { 0 };
+        // The surround panners glide into new settings over the first blocks after REAPER sets them.
+        let from = if plugin.starts_with("ReaSurround") { 1024 } else { 0 };
         let result = null(&dir.join(format!("{name}.RPP")), from);
         match &result {
             Ok(d) => println!("{name:<36} {d:.2e}"),

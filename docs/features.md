@@ -241,7 +241,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   | ScyNINJAM | ReaNINJAM | ScyCast | ReaCast |
   | ScyTune | ReaTune | ScyPitch | ReaPitch |
   | ScyVoice | ReaVoice | ScySynDr | ReaSynDr |
-  | ScySurroundPan | ReaSurroundPan | | |
+  | ScySurroundPan | ReaSurroundPan | ScySurround | ReaSurround |
 
   ScyEQ, ScyVerb, ScySampler and ScyDelay settings stored in projects play through built-in equivalents (the sampler receives the track's MIDI, live input
   and MIDI an earlier effect sends; musical delay lengths follow the tempo map), as do the
@@ -266,7 +266,9 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   velocity as gain, Multiout putting each drum on its own output), and ScySurroundPan pans ReaSurroundPan's inputs
   onto its speakers (any number of inputs and outputs, as the track's channels give it; rows of
   speakers by Y, its pan laws from 0 to -6 dB, centre and side percentages, speaker influence,
-  LFE sends, input delays, gains, mutes and solos). Settings an emulation does not cover
+  LFE sends, input delays, gains, mutes and solos), as ScySurround does with the older
+  ReaSurround's distance panning (each speaker's reach from its influence, room scale, centre
+  trim, heights, LFE sends). Settings an emulation does not cover
   (ScyFir's dynamics modes, other ScyVerb modules) run in REAPER's own binary when it is on the
   VST path.
 - **Network stock effects**: ScyStream (ReaStream) sends a track's audio (up to 8 channels) and
