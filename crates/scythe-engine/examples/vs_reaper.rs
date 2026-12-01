@@ -4,9 +4,10 @@
 //!
 //! vs_reaper prepare <src.RPP> <dst.RPP> <render.wav> [--range START END] [--strip]
 //!     Copies a project with its render settings made comparable: 32-bit float WAV of the master,
-//!     full speed, over START-END seconds (default the whole project). Media outside the
-//!     project folder is pointed at `ext/` beside the copy, and the files to copy there are
-//!     printed (`copy <from> <to>`), so neither program writes beside the originals. `--strip`
+//!     mixed at the project's rate whatever the audio device's, full speed, over START-END
+//!     seconds (default the whole project). Media outside the project folder is pointed at
+//!     `ext/` beside the copy, and the files to copy there are printed (`copy <from> <to>`),
+//!     so neither program writes beside the originals. `--strip`
 //!     drops every effect that is not one of REAPER's own (NAM, setBfree, VST 3 …), which
 //!     REAPER cannot run here.
 //! vs_reaper synth <dst dir> <name> <tracks> <seconds> <chain> <a.RPP:b.RPP…> <render.wav>
@@ -32,7 +33,10 @@ fn render_lines(render: &Path, range: Option<(f64, f64)>, rate: u32) -> Vec<Node
         format!("RENDER_FMT 0 2 {rate}"),
         "RENDER_1X 0".to_owned(),
         range,
-        "RENDER_RESAMPLE 3 0 1".to_owned(),
+        // The last field off: REAPER mixes at the render's rate. On, it mixes at the project's
+        // rate, which for a project that does not force one is the audio device's: 48 kHz
+        // here, where JACK is not running, so a 44.1 kHz project came out resampled from 48 kHz.
+        "RENDER_RESAMPLE 3 0 0".to_owned(),
         "RENDER_ADDTOPROJ 0".to_owned(),
         "RENDER_STEMS 0".to_owned(),
         "RENDER_DITHER 0".to_owned(),

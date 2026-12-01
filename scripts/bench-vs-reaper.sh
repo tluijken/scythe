@@ -60,7 +60,8 @@ copy() { # name source seconds-from seconds-to reaper(yes/no) [--strip]
   local name=$1 src=$2 from=$3 to=$4 both=$5 strip=${6:-}
   wanted "$name" || return 0
   local dir="$work/$name"
-  if [ ! -f "$dir/$name.RPP" ]; then
+  # Copies made before they mixed at the render's rate are made again.
+  if ! grep -q 'RENDER_RESAMPLE 3 0 0' "$dir/$name.RPP" 2>/dev/null; then
     mkdir -p "$dir/out"
     [ -d "$(dirname "$src")/Media" ] && cp -r "$(dirname "$src")/Media" "$dir/"
     "$vs" prepare "$src" "$dir/$name.RPP" "$dir/out/$name.wav" --range "$from" "$to" $strip |
