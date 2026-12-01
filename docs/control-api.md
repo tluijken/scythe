@@ -31,8 +31,8 @@ own, each limited to a role:
 | Role | Commands | Events |
 |---|---|---|
 | `admin` | all, MCP, `/api/files`, `/api/peaks` | all |
-| `musician` (one musician's mix, found by name) | `mix.list` (their mix alone), `mix.get`, `mix.level`, `mix.pan`, `mix.mute`, `mix.more_me`, `mix.volume`, `mix.click` on their own mix; `transport.state`, `setlist.status`, `access.whoami`; `snapshot` answers `{"revision", "name", "transport", "access"}` | `meters` with only their mix in `mixes` (no tracks, no master), `project_changed` |
-| `stage` | every `setlist.*` command but `setlist.marker_actions`, editing included; `transport.play`, `transport.stop`, `transport.state`, `transport.health`, `transport.performance`; `project.save` without a `path` (the project's own file); `live.projects`, `live.open`; `access.whoami`; the same short `snapshot` | `transport` (with the count-in), `setlist`, `health`, `project_changed` |
+| `musician` (one musician's mix, found by name) | `mix.list` (their mix alone), `mix.get`, `mix.level`, `mix.pan`, `mix.mute`, `mix.more_me`, `mix.volume`, `mix.click` on their own mix; `transport.state`, `setlist.status`, `tuner.read`, `access.whoami`; `snapshot` answers `{"revision", "name", "transport", "access"}` | `meters` with only their mix in `mixes` (no tracks, no master), `project_changed`, `tuner` |
+| `stage` | every `setlist.*` command but `setlist.marker_actions`, editing included; `transport.play`, `transport.stop`, `transport.state`, `transport.health`, `transport.performance`; `project.save` without a `path` (the project's own file); `live.projects`, `live.open`; `tuner.read`; `access.whoami`; the same short `snapshot` | `transport` (with the count-in), `setlist`, `health`, `project_changed`, `tuner` |
 
 Anything else answers `forbidden` (HTTP 403). The check runs on the session's thread for every
 command, from HTTP, the WebSocket or anything else, so a page cannot widen it. Without an admin
@@ -956,6 +956,17 @@ the `.RPP` files in it and in its subfolders one level down (one per band, say),
 | `live.projects` | | `{"folder", "projects": [{"name", "folder", "path"}], "current"}`: `name` is the file without `.RPP`, `folder` the subfolder it lies in (empty at the top), `current` the path of the project open now; no `projects` without a live folder |
 | `live.open` | `path` (one from `live.projects`) | the project opened; the project open until then is saved first when it has changes and a file, so what was edited on stage stays |
 
+### Tuners
+
+Every ScyTune (ReaTune) on a track's chain or record input chain, containers included, is a
+tuner: a band keeps one with correction off on an input track to tune guitar and bass. Reading
+it loads what the effect last detected and never holds up the audio. The admin, the stage link
+and musician links may read them.
+
+| `cmd` | Arguments | Answer |
+|---|---|---|
+| `tuner.read` | `watch?` (false) | `{"tuners": [{"track", "track_index", "track_name", "chain", "fx_index", "inside"?, "pitch"}]}` in track order: `track` is the track's id, `track_index` its position from 0, `track_name` empty when it has none, `chain` `track` or `input`, `inside` the containers holding it. `pitch` is `{"note", "midi", "cents", "hz"}` (`"A3"`, 57, cents -50 to 50 off that note) or `null` while there is no clear pitch or the effect is bypassed. With `watch` the `tuner` event brings the same list about 20 times a second for the next 5 seconds; a tuner display asks again every few seconds |
+
 ## The snapshot
 
 ```json
@@ -1011,6 +1022,7 @@ runs (also across undo) but not across opening the project again; names and GUID
 | `setlist` | the setlist status | when the setlist played, its current or next song, play state or options change (not as the song plays on; use `transport` for that) |
 | `health` | the health state | every second, and at once when xruns are counted or the device goes or comes back |
 | `agent_activity` | the `agents.activity` answer with the newest 30 calls | admin only; when an MCP agent connects, goes, says what it does or makes a call, and when the agent undo step changes (at most 10 a second) |
+| `tuner` | `tuners`, as `tuner.read` answers them | about 20 times a second for 5 seconds after a `tuner.read` with `watch`; not kept for `events.since` |
 
 ## Extending
 

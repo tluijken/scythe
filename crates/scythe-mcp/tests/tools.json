@@ -16088,6 +16088,24 @@
   },
   {
     "annotations": {
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Every ScyTune (ReaTune) on a track, containers included, with the pitch it hears now.\nWith `watch` the `tuner` event brings the same list about 20 times a second for the\nnext 5 seconds; a tuner display asks again before they run out.\n\nControl API command `tuner.read`.",
+    "inputSchema": {
+      "properties": {
+        "watch": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "tuner_read",
+    "title": "Tuner read"
+  },
+  {
+    "annotations": {
       "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": false,

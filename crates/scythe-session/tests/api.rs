@@ -2599,3 +2599,125 @@ fn an_old_project_s_scyeq_baselines_move_to_the_parameters_units_when_it_opens()
     assert_eq!(base(&s), 0.25);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+mod tuners {
+    use std::time::Instant;
+
+    use scythe_core::FxSlot;
+    use scythe_core::rpp::{Chunk, Node};
+    use scythe_engine::stock::reatune::DEFAULTS;
+    use scythe_session::access::{self, Scope};
+
+    use super::*;
+
+    fn reatune() -> FxSlot {
+        let stock = scythe_engine::stock::by_name("ReaTune").unwrap();
+        let state: Vec<u8> = DEFAULTS.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let id = format!("{}<{}>", stock.vst_id, stock.guid);
+        let mut chunk = Chunk::new("VST", &[&stock.display(), stock.file, "0", "", &id, ""]);
+        for line in scythe_engine::builtin::vst_lines(stock.vst_id, &state) {
+            chunk.line([line]);
+        }
+        FxSlot {
+            name: stock.display(),
+            enabled: true,
+            raw: vec![Node::Line("BYPASS 0 0 0".into()), Node::Chunk(chunk)],
+        }
+    }
+
+    /// An unnamed track with a ReaTune hearing a 220 Hz tone, and a track without one.
+    fn tuned(dir: &std::path::Path) -> Session {
+        std::fs::create_dir_all(dir).unwrap();
+        let wav = dir.join("a3.wav");
+        let rate = 48_000u32;
+        let tone: Vec<f32> =
+            (0..rate * 4).map(|n| 0.3 * (std::f32::consts::TAU * 220.0 * n as f32 / rate as f32).sin()).collect();
+        write_wav(&wav, rate, &tone);
+        let pool = Arc::new(MediaPool::with_resample(ResampleMode::PLAYBACK));
+        let mut s = Session::new(Engine::start_null(pool, rate, None));
+        add_track(&mut s, "");
+        add_track(&mut s, "Keys");
+        ok(&mut s, json!({"cmd": "mix.create", "musician": "Drummer", "own": ["Keys"]}));
+        s.edit("Add a tuner", |p| {
+            p.tracks[0].items.push(Item::new(0.0, 4.0, Take::from_file(wav.clone())));
+            p.tracks[0].fx.push(reatune());
+        });
+        s
+    }
+
+    fn read(s: &mut Session, scope: &Scope, watch: bool) -> Value {
+        access::run(s, scope, serde_json::from_value(json!({"cmd": "tuner.read", "watch": watch})).unwrap())
+            .unwrap_or_else(|e| panic!("{scope:?}: {e}"))
+    }
+
+    #[test]
+    fn a_tuner_reads_the_note_it_hears() {
+        let dir = std::env::temp_dir().join(format!("scythe-tuner-{}", std::process::id()));
+        let mut s = tuned(&dir);
+        let silent = read(&mut s, &Scope::Admin, false);
+        let tuners = silent["tuners"].as_array().unwrap();
+        assert_eq!(tuners.len(), 1, "{silent}");
+        assert_eq!(
+            (&tuners[0]["track_index"], &tuners[0]["track_name"], &tuners[0]["chain"], &tuners[0]["fx_index"]),
+            (&json!(0), &json!(""), &json!("track"), &json!(0))
+        );
+        assert_eq!(tuners[0]["pitch"], Value::Null, "silence has no pitch");
+
+        ok(&mut s, json!({"cmd": "transport.play"}));
+        // The first window holding the tone also holds the silence before it.
+        let start = Instant::now();
+        let mut heard = None;
+        let pitch = loop {
+            s.poll();
+            let pitch = read(&mut s, &Scope::Stage, false)["tuners"][0]["pitch"].clone();
+            if !pitch.is_null() {
+                heard.get_or_insert_with(Instant::now);
+            }
+            if heard.is_some_and(|at| at.elapsed() > Duration::from_millis(300))
+                || start.elapsed() > Duration::from_secs(5)
+            {
+                break pitch;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        ok(&mut s, json!({"cmd": "transport.stop"}));
+        assert_eq!(pitch["note"], "A3", "{pitch}");
+        assert_eq!(pitch["midi"], 57);
+        assert!(pitch["cents"].as_f64().unwrap().abs() < 3.0, "{pitch}");
+        assert!((pitch["hz"].as_f64().unwrap() - 220.0).abs() < 0.5, "{pitch}");
+
+        s.edit("Bypass the tuner", |p| p.tracks[0].fx[0].enabled = false);
+        assert_eq!(read(&mut s, &Scope::Admin, false)["tuners"][0]["pitch"], Value::Null);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_stage_and_musicians_watch_the_tuners() {
+        let dir = std::env::temp_dir().join(format!("scythe-tuner-watch-{}", std::process::id()));
+        let mut s = tuned(&dir);
+        let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+        let seen = events.clone();
+        let (_handle, mut pump) =
+            control::channel(Arc::new(|| {}), Arc::new(move |e: &Event| seen.lock().unwrap().push(e.clone())));
+        pump.wait(&mut s, Duration::from_millis(120));
+        let tuner = |events: &Arc<Mutex<Vec<Event>>>| {
+            events.lock().unwrap().iter().find(|e| matches!(e, Event::Tuner(_))).cloned()
+        };
+        assert!(tuner(&events).is_none(), "nobody watches yet");
+
+        let drummer = Scope::Musician { musician: "Drummer".into() };
+        assert_eq!(read(&mut s, &drummer, true)["tuners"].as_array().map(Vec::len), Some(1));
+        for _ in 0..3 {
+            pump.wait(&mut s, Duration::from_millis(60));
+        }
+        let Some(event) = tuner(&events) else { panic!("watching sends the tuner event") };
+        let Event::Tuner(t) = &event else { unreachable!() };
+        assert_eq!(t.tuners.len(), 1);
+        assert_eq!(t.tuners[0].track_index, 0);
+        for scope in [&Scope::Admin, &Scope::Stage, &drummer] {
+            assert!(scope.event(&event).is_some(), "{scope:?}");
+        }
+        assert_eq!(read(&mut s, &Scope::Stage, false)["tuners"].as_array().map(Vec::len), Some(1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

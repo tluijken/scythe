@@ -1,7 +1,7 @@
 //! Who may do what over the control API. The admin token may do everything; a musician's link
 //! only reads and changes that musician's own monitor mix; the stage link plays and edits
-//! the setlists. Every command from a client passes [`run`] on the session's thread, so
-//! the rules hold for the web UI, scripts and anything else alike.
+//! the setlists. Both may read the tuners. Every command from a client passes [`run`] on the
+//! session's thread, so the rules hold for the web UI, scripts and anything else alike.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -46,10 +46,14 @@ impl Scope {
                     .cloned()
                     .collect(),
             })),
-            (Self::Musician { .. }, Event::ProjectChanged { .. }) => Some(event.clone()),
+            (Self::Musician { .. }, Event::ProjectChanged { .. } | Event::Tuner(_)) => Some(event.clone()),
             (
                 Self::Stage,
-                Event::Transport(_) | Event::Setlist(_) | Event::Health(_) | Event::ProjectChanged { .. },
+                Event::Transport(_)
+                | Event::Setlist(_)
+                | Event::Health(_)
+                | Event::ProjectChanged { .. }
+                | Event::Tuner(_),
             ) => Some(event.clone()),
             _ => None,
         }
@@ -127,7 +131,9 @@ pub fn run(session: &mut Session, scope: &Scope, command: Command) -> Result<Val
                 check_mix(session, scope, musician, mix)?;
                 true
             }
-            Command::Transport(TransportCommand::State) | Command::Setlist(SetlistCommand::Status) => true,
+            Command::Transport(TransportCommand::State)
+            | Command::Setlist(SetlistCommand::Status)
+            | Command::Tuner(_) => true,
             _ => false,
         };
         if !allowed {
@@ -146,6 +152,7 @@ pub fn run(session: &mut Session, scope: &Scope, command: Command) -> Result<Val
         // Whether markers run actions is the session's set-up, not the set's.
         Command::Setlist(SetlistCommand::MarkerActions { .. }) => false,
         Command::Setlist(_) => true,
+        Command::Tuner(_) => true,
         // What it edits on stage has to outlast a restart, but only in the project's own file.
         Command::Project(ProjectCommand::Save { path: None }) => true,
         _ => false,

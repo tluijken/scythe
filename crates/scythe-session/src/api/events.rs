@@ -25,6 +25,9 @@ pub enum Event {
     /// The AI agents connected over MCP and their recent tool calls changed (admin only): the
     /// `agents.activity` answer with the newest calls.
     AgentActivity(crate::agents::Activity),
+    /// Every tuner and the pitch it hears, about 20 times a second while a client watches them
+    /// (`tuner.read` with `watch`).
+    Tuner(Tuners),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,4 +47,9 @@ pub struct TrackMeter {
     /// For a monitor mix in `mixes`: whose mix it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub musician: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tuners {
+    pub tuners: Vec<super::tuner::TunerReading>,
 }

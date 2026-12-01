@@ -16,8 +16,8 @@ use crate::Session;
 const KEPT: usize = 256;
 
 /// The recent events worth telling a client that comes back later: project changes, notices,
-/// setlist and transport changes, the device's health when it changes. Meters and the moving
-/// play position are left out.
+/// setlist and transport changes, the device's health when it changes. Meters, tuners and the
+/// moving play position are left out.
 #[derive(Debug, Default)]
 pub struct EventLog {
     events: VecDeque<(u64, u64, Event)>,
@@ -26,7 +26,7 @@ pub struct EventLog {
 
 impl EventLog {
     pub fn push(&mut self, event: Event) {
-        if matches!(event, Event::Meters(_)) {
+        if matches!(event, Event::Meters(_) | Event::Tuner(_)) {
             return;
         }
         // One project change stands for the ones before it that nothing else came between.

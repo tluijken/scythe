@@ -104,6 +104,8 @@ fn every_role_stays_inside_its_bounds() {
         let own = mixes[0]["id"].clone();
         let (status, body) = command(addr, &drummer_token, json!({"cmd": "mix.more_me", "mix": own, "db": 4.0}));
         assert_eq!(status, 200, "{body}");
+        let (status, body) = command(addr, &drummer_token, json!({"cmd": "tuner.read"}));
+        assert_eq!((status, &body["result"]), (200, &json!({"tuners": []})), "a musician reads the tuners");
         for refused in [
             json!({"cmd": "mix.more_me", "mix": "MON Singer", "db": 4.0}),
             json!({"cmd": "mix.output", "mix": own, "output": 6}),
@@ -128,6 +130,7 @@ fn every_role_stays_inside_its_bounds() {
             json!({"cmd": "setlist.import", "text": "Encore\nOpener"}),
             json!({"cmd": "setlist.rename", "name": "Encores"}),
             json!({"cmd": "setlist.delete"}),
+            json!({"cmd": "tuner.read"}),
         ] {
             let (status, body) = command(addr, &stage_token, allowed.clone());
             assert_eq!(status, 200, "{allowed}: {body}");
@@ -179,6 +182,13 @@ fn every_role_stays_inside_its_bounds() {
         let stage = runtime.block_on(listen(addr, &stage_token, &[json!({"cmd": "transport.play"})], wait));
         assert!(stage.iter().any(|m| m["type"] == "reply" && m["ok"] == true));
         assert!(events(&stage, "meters").is_empty());
+        assert!(events(&stage, "tuner").is_empty(), "tuners go out while someone watches them");
+        let watching =
+            runtime.block_on(listen(addr, &stage_token, &[json!({"cmd": "tuner.read", "watch": true})], wait));
+        assert!(!events(&watching, "tuner").is_empty());
+        let musician =
+            runtime.block_on(listen(addr, &drummer_token, &[json!({"cmd": "tuner.read", "watch": true})], wait));
+        assert!(!events(&musician, "tuner").is_empty());
         assert!(!events(&stage, "transport").is_empty());
         let admin = runtime.block_on(listen(addr, ADMIN, &[json!({"cmd": "transport.stop"})], wait));
         assert_eq!(admin[0]["access"]["role"], "admin");

@@ -197,6 +197,10 @@ impl ControlPump {
                 .map(|m| TrackMeter { id: m.track.0, peak: peak(m.track), musician: Some(m.musician) })
                 .collect();
             (self.sink)(&Event::Meters(Meters { master: session.master_level, tracks, mixes }));
+            if session.tuners.watched(now) {
+                let tuners = crate::api::tuner::read(session);
+                (self.sink)(&Event::Tuner(crate::api::events::Tuners { tuners }));
+            }
         }
         let now_agents = Instant::now();
         session.agents.expire(now_agents);

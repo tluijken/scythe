@@ -14,7 +14,7 @@ use scythe_session::api::{
     midi_edit::MidiEditCommand, mix::MixCommand, modulation::ModulationCommand, nam::NamCommand,
     project::ProjectCommand, recording::RecordingCommand, render::RenderCommand, rig::RigCommand,
     script::ScriptCommand, sends::SendCommand, setlist::SetlistCommand, surface::SurfaceCommand, tempo::TempoCommand,
-    theme::ThemeCommand, timing::TimingCommand, tracks::TrackCommand, transport::TransportCommand,
+    theme::ThemeCommand, timing::TimingCommand, tracks::TrackCommand, transport::TransportCommand, tuner::TunerCommand,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -128,6 +128,7 @@ fn domains() -> Vec<Value> {
         schema::<NamCommand>(),
         schema::<AudioCommand>(),
         schema::<EqCommand>(),
+        schema::<TunerCommand>(),
     ]
 }
 

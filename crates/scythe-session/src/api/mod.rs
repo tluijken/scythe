@@ -40,6 +40,7 @@ pub mod theme;
 pub mod timing;
 pub mod tracks;
 pub mod transport;
+pub mod tuner;
 
 use schemars::JsonSchema;
 use scythe_core::units::db_to_gain;
@@ -89,6 +90,7 @@ pub enum Command {
     Audio(audio::AudioCommand),
     Agents(agents::AgentsCommand),
     Eq(eq::EqCommand),
+    Tuner(tuner::TunerCommand),
 }
 
 /// Commands of other domains that `timing` answers, besides `item.stretch_markers*`.
@@ -157,6 +159,7 @@ impl<'de> Deserialize<'de> for Command {
             "audio" => serde_json::from_value(value).map(Command::Audio),
             "agents" => serde_json::from_value(value).map(Command::Agents),
             "eq" => serde_json::from_value(value).map(Command::Eq),
+            "tuner" => serde_json::from_value(value).map(Command::Tuner),
             _ => return Err(D::Error::custom(format!("unknown command domain \"{domain}\""))),
         };
         parsed.map_err(D::Error::custom)
@@ -199,6 +202,7 @@ pub fn execute(session: &mut Session, command: Command) -> Result<Value, ApiErro
         Command::Audio(c) => audio::execute(session, c),
         Command::Agents(c) => agents::execute(session, c),
         Command::Eq(c) => eq::execute(session, c),
+        Command::Tuner(c) => tuner::execute(session, c),
     }
 }
 

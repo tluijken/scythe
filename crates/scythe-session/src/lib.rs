@@ -160,6 +160,8 @@ pub struct Session {
     pub event_log: api::feed::EventLog,
     /// The AI agents driving the session over MCP, what they did and whether they are paused.
     pub agents: agents::Agents,
+    /// The tuners' readings and whether a client watches them.
+    pub tuners: api::tuner::Tuners,
     /// Runs ReaScript for `script.run`; the desktop app sets it.
     pub script_runner: Option<api::script::ScriptRunner>,
     /// The channel maps and aliases of the preferences (`[alias_in_*]`, `[alias_out_*]`), by
@@ -255,6 +257,7 @@ impl Session {
             active_tab: 0,
             event_log: Default::default(),
             agents: Default::default(),
+            tuners: Default::default(),
             script_runner: None,
             aliases: HashMap::new(),
             memory_locked: false,
