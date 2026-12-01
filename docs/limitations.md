@@ -317,7 +317,9 @@ measured.
   next few hundred frames. ReaSurround's diffuse, bias and angle are kept but not applied.
   Not emulated (Scythe
   hosts REAPER's own Linux binaries when they are on the VST path, otherwise the slots pass
-  audio through): ReaVocode.
+  audio through): ReaVocode. Its output rings at the modulator's own frequencies rather than at
+  fixed band centres (an all-pole filter fitted to the modulator shaping the carrier, linear in
+  both levels, no latency), which a channel vocoder cannot reproduce.
 - Network stock plugins (ScyStream, ScyNINJAM, ScyCast) only use the network in the live
   engine: in offline renders a sender passes its input through and a receiver adds nothing,
   where REAPER streams during renders too. ScyStream plays a stream of another sample rate at
