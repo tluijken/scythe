@@ -16,7 +16,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,8 +26,8 @@ use crate::fx::{Effect, ProcessContext};
 
 pub const STATE_LEN: usize = 1564;
 const TEXT: usize = 256;
-const RATES: [u32; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
-const BITRATES: [u32; 17] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+pub const RATES: [u32; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+pub const BITRATES: [u32; 17] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
 const RING_SECONDS: usize = 4;
 
 /// Parameter ids besides REAPER's gain.
@@ -157,6 +157,7 @@ pub enum Status {
 struct Shared {
     stop: AtomicBool,
     status: Mutex<Status>,
+    sent: AtomicU64,
     title: Mutex<Option<Settings>>,
 }
 
@@ -273,6 +274,7 @@ fn stream(settings: Settings, engine_rate: u32, mut ring: rtrb::Consumer<f32>, s
                     shared.stop.store(true, Ordering::Relaxed);
                     break;
                 }
+                shared.sent.fetch_add(n as u64, Ordering::Relaxed);
             }
         })
     };
@@ -373,6 +375,11 @@ impl Cast {
             .map_or(Status::NotConnected, |l| l.shared.status.lock().map(|s| s.clone()).unwrap_or(Status::NotConnected))
     }
 
+    /// Bytes of MP3 sent to the server since the stream started.
+    pub fn bytes_sent(&self) -> u64 {
+        self.link.as_ref().map_or(0, |l| l.shared.sent.load(Ordering::Relaxed))
+    }
+
     /// Blocks the stream lost because the encoder fell behind.
     pub fn dropped(&self) -> u64 {
         self.dropped
@@ -387,6 +394,7 @@ impl Cast {
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             status: Mutex::new(Status::Connecting),
+            sent: AtomicU64::new(0),
             title: Mutex::new(None),
         });
         let (s, rate, sh) = (self.settings.clone(), self.sample_rate, shared.clone());
@@ -509,6 +517,33 @@ mod tests {
     }
 
     #[test]
+    fn every_setting_round_trips_through_reapers_state() {
+        let mut fx = Cast::new(&reaper_state(), 48000, false).unwrap();
+        let s = Settings {
+            host: "radio.example:8010".into(),
+            password: "hunter2".into(),
+            description: "Live set".into(),
+            genre: "Rock".into(),
+            url: "http://radio.example".into(),
+            title: "Song".into(),
+            sample_rate: 48000,
+            channels: 1,
+            bitrate: 192,
+            broadcast: true,
+            ..fx.settings().clone()
+        };
+        fx.set_settings(s.clone());
+        let saved = fx.save_state().unwrap();
+        assert_eq!(saved.len(), STATE_LEN);
+        assert_eq!(&saved[8..27], b"radio.example:8010\0");
+        assert_eq!(&saved[8 + TEXT..8 + TEXT + 8], b"hunter2\0");
+        assert_eq!(&saved[8 + 5 * TEXT..8 + 5 * TEXT + 7], b"Song\0\0\0");
+        assert_eq!(saved[8 + 5 * TEXT + 200], 0xff, "bytes past a string stay as REAPER left them");
+        assert_eq!(&saved[1548..1564], &[0x80, 0xbb, 0, 0, 1, 0, 0, 0, 192, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(Cast::new(&saved, 48000, false).unwrap().settings(), &s);
+    }
+
+    #[test]
     fn requests_match_reapers() {
         let s = Settings::parse(&reaper_state()).unwrap();
         assert_eq!(
@@ -576,6 +611,7 @@ mod tests {
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
         assert_eq!(fx.status(), Status::Connected);
+        assert!(fx.bytes_sent() > 128_000 / 8, "{} bytes sent", fx.bytes_sent());
         drop(fx);
         std::thread::sleep(Duration::from_millis(500));
         let (stream, title) = got.lock().unwrap().clone();

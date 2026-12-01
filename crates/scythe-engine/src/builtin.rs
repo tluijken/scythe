@@ -123,27 +123,49 @@ impl Builtin {
     /// An FX slot holding `state` in REAPER's VST chunk layout.
     pub fn slot_with(self, state: &[u8]) -> FxSlot {
         let Some(stock) = self.stock() else { return crate::scythe_eq::slot(Some(state)) };
-        let display = stock.display();
-        let id = format!("{}<{}>", stock.vst_id, stock.guid);
-        let mut chunk = Chunk::new("VST", &[&display, stock.file, "0", "", &id, ""]);
-        let lines = if matches!(self, Self::Gate | Self::Compressor) {
-            sidechain_vst_lines(stock.vst_id, state)
+        if matches!(self, Self::Gate | Self::Compressor) {
+            stock_slot_with(stock, sidechain_vst_lines(stock.vst_id, state))
         } else {
-            vst_lines(stock.vst_id, state)
-        };
-        for line in lines {
-            chunk.line([line]);
+            stock_slot(stock, state)
         }
-        FxSlot {
-            name: display,
-            enabled: true,
-            raw: vec![
-                Node::Line("BYPASS 0 0 0".into()),
-                Node::Chunk(chunk),
-                Node::Line(format!("FXID {}", scythe_core::model::new_guid())),
-                Node::Line("WAK 0 0".into()),
-            ],
-        }
+    }
+}
+
+/// An FX slot of `stock` holding `state` in REAPER's VST chunk layout.
+pub fn stock_slot(stock: &crate::stock::StockPlugin, state: &[u8]) -> FxSlot {
+    stock_slot_with(stock, vst_lines(stock.vst_id, state))
+}
+
+/// A stock slot's own state, as the plugin reads it.
+pub fn stock_state(slot: &FxSlot) -> Option<Vec<u8>> {
+    let lines: Vec<String> = slot
+        .plugin()?
+        .children
+        .iter()
+        .filter_map(|n| match n {
+            Node::Line(l) => Some(l.trim().to_owned()),
+            Node::Chunk(_) => None,
+        })
+        .collect();
+    crate::vst2::ReaperVstState::decode(&lines).map(|s| s.chunk)
+}
+
+fn stock_slot_with(stock: &crate::stock::StockPlugin, lines: Vec<String>) -> FxSlot {
+    let display = stock.display();
+    let id = format!("{}<{}>", stock.vst_id, stock.guid);
+    let mut chunk = Chunk::new("VST", &[&display, stock.file, "0", "", &id, ""]);
+    for line in lines {
+        chunk.line([line]);
+    }
+    FxSlot {
+        name: display,
+        enabled: true,
+        raw: vec![
+            Node::Line("BYPASS 0 0 0".into()),
+            Node::Chunk(chunk),
+            Node::Line(format!("FXID {}", scythe_core::model::new_guid())),
+            Node::Line("WAK 0 0".into()),
+        ],
     }
 }
 

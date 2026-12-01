@@ -64,6 +64,52 @@ pub const DEFAULTS: [u32; 26] = [
     0,
 ];
 
+/// The words of the state an editor changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TuneSettings {
+    pub correct: bool,
+    /// A4 in Hz.
+    pub reference: u32,
+    /// The notes correction may land on, bit `k` the note `k` semitones above A.
+    pub scale: u32,
+    pub attack_ms: u32,
+    pub window_ms: u32,
+    /// The pitch shifter, as a take's pitch mode.
+    pub shifter: u32,
+}
+
+impl TuneSettings {
+    pub fn parse(chunk: &[u8]) -> Self {
+        Self {
+            correct: word(chunk, CORRECT) != 0,
+            reference: word(chunk, REFERENCE),
+            scale: word(chunk, SCALE),
+            attack_ms: word(chunk, ATTACK),
+            window_ms: word(chunk, WINDOW),
+            shifter: word(chunk, SHIFTER),
+        }
+    }
+
+    /// Writes the settings over `chunk`, keeping its other words.
+    pub fn write(&self, chunk: &mut Vec<u8>) {
+        let have = chunk.len() / 4;
+        if have < DEFAULTS.len() {
+            chunk.truncate(have * 4);
+            chunk.extend(DEFAULTS[have..].iter().flat_map(|w| w.to_le_bytes()));
+        }
+        for (i, v) in [
+            (CORRECT, self.correct as u32),
+            (REFERENCE, self.reference),
+            (SCALE, self.scale),
+            (ATTACK, self.attack_ms),
+            (WINDOW, self.window_ms),
+            (SHIFTER, self.shifter),
+        ] {
+            chunk[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
 /// Lowest and highest fundamentals the tuner looks for.
 const LOWEST: f64 = 50.0;
 const HIGHEST: f64 = 2000.0;
@@ -195,6 +241,28 @@ impl Tune {
         self.reading.detected()
     }
 
+    pub fn settings(&self) -> TuneSettings {
+        TuneSettings::parse(&self.chunk)
+    }
+
+    /// Takes new settings, starting the tuner over; not for the audio thread.
+    pub fn set_settings(&mut self, settings: TuneSettings) {
+        if settings != self.settings() {
+            let mut chunk = self.chunk.clone();
+            settings.write(&mut chunk);
+            self.load(chunk);
+        }
+    }
+
+    /// Rebuilds the tuner from `chunk`, keeping the reading its display holds.
+    fn load(&mut self, chunk: Vec<u8>) -> bool {
+        let Some(mut next) = Self::from_reatune(&chunk, self.sample_rate as u32) else { return false };
+        next.reading = self.reading.clone();
+        next.reading.reference.store((next.reference as f32).to_bits(), Ordering::Relaxed);
+        *self = next;
+        true
+    }
+
     /// Whether the state sends the detected notes as MIDI (not emulated).
     pub fn sends_midi(&self) -> bool {
         word(&self.chunk, MIDI_OUT) != 0
@@ -276,6 +344,10 @@ impl Effect for Tune {
         Some(self.chunk.clone())
     }
 
+    fn update_state(&mut self, chunk: &[u8]) -> bool {
+        self.load(chunk.to_vec())
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }
@@ -329,6 +401,57 @@ mod tests {
         assert!(!tune.correct);
         assert_eq!(tune.window, 9600);
         assert_eq!(tune.save_state().unwrap(), state);
+    }
+
+    #[test]
+    fn settings_round_trip_through_reapers_state() {
+        use base64::Engine as _;
+        let state = base64::engine::general_purpose::STANDARD.decode(CORPUS).unwrap();
+        let mut tune = Tune::from_reatune(&state, 48000).unwrap();
+        let reading = tune.reading();
+        let s = tune.settings();
+        assert_eq!(
+            s,
+            TuneSettings {
+                correct: false,
+                reference: 440,
+                scale: 0xfff,
+                attack_ms: 250,
+                window_ms: 200,
+                shifter: 0xb_0000
+            }
+        );
+        let next = TuneSettings {
+            correct: true,
+            reference: 432,
+            scale: 0b1010_1101_0101,
+            attack_ms: 20,
+            window_ms: 50,
+            shifter: 2 << 16,
+        };
+        tune.set_settings(next);
+        let saved = tune.save_state().unwrap();
+        assert_eq!(saved.len(), state.len());
+        let words: Vec<u32> = saved.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        assert_eq!(
+            [words[CORRECT], words[REFERENCE], words[SCALE], words[ATTACK], words[WINDOW], words[SHIFTER]],
+            [1, 432, 0b1010_1101_0101, 20, 50, 2 << 16]
+        );
+        for (i, (a, b)) in saved.chunks(4).zip(state.chunks(4)).enumerate() {
+            if ![CORRECT, REFERENCE, SCALE, ATTACK, WINDOW, SHIFTER].contains(&i) {
+                assert_eq!(a, b, "word {i} kept");
+            }
+        }
+        assert!(tune.correct && tune.window == 2400 && tune.reference == 432.0);
+        assert!(Arc::ptr_eq(&reading, &tune.reading()), "the tuner display keeps its reading");
+        let mut back = Tune::from_reatune(&state, 48000).unwrap();
+        assert!(back.update_state(&saved));
+        assert_eq!(back.settings(), next);
+        assert_eq!(back.save_state().unwrap(), saved);
+        let mut short = Vec::new();
+        next.write(&mut short);
+        assert_eq!(short.len(), 4 * DEFAULTS.len());
+        assert_eq!(TuneSettings::parse(&short), next);
     }
 
     /// REAPER passes audio through untouched when correction is off, and when it is on but the

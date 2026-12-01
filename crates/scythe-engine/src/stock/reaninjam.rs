@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::ninjam::{self, BOUNDARY, Interval, LOCAL, Login, SessionEnds, Shared, Status};
+use super::ninjam::{self, BOUNDARY, Interval, LOCAL, Login, SessionEnds, Shared, Status, channel_key};
 use super::param;
 use crate::clap_host::ParamInfo;
 use crate::fx::{Effect, ProcessContext};
@@ -23,6 +23,10 @@ const QUEUE: usize = 256;
 /// Seconds of the local channel the ring to the session holds.
 const RING_SECONDS: usize = 8;
 const CLICK_SECONDS: f64 = 0.01;
+/// REAPER gives a remote channel it has not heard before -12 dB.
+pub const NEW_CHANNEL_GAIN: f32 = 0.251_188_64;
+/// Remote channels whose volume was set.
+const GAINS: usize = 256;
 
 /// Parameter ids (REAPER lists none of its own).
 pub const METRONOME: u32 = 10;
@@ -89,6 +93,9 @@ pub struct Ninjam {
     /// Gains of the metronome and of the remote channels.
     pub metronome: f32,
     pub remote: f32,
+    /// Volumes set for remote channels, by [`channel_key`]; others play at [`NEW_CHANNEL_GAIN`].
+    gains: Vec<(u64, f32)>,
+    login: Option<Login>,
 }
 
 impl Ninjam {
@@ -101,12 +108,15 @@ impl Ninjam {
             channel_name: "default channel".into(),
             metronome: 0.5,
             remote: 1.0,
+            gains: Vec::with_capacity(GAINS),
+            login: None,
         }
     }
 
     /// Logs in to a server and starts playing along; fails where this instance may not use
     /// the network (offline renders).
     pub fn connect(&mut self, login: Login) -> Result<(), String> {
+        self.login = Some(login.clone());
         if !self.network {
             return Err("only the live engine connects to NINJAM servers".into());
         }
@@ -136,6 +146,30 @@ impl Ninjam {
 
     pub fn disconnect(&mut self) {
         self.link = None;
+    }
+
+    /// What the last connect logged in with, while this instance runs.
+    pub fn login(&self) -> Option<&Login> {
+        self.login.as_ref()
+    }
+
+    /// The linear volume remote channel `index` of `user` plays at.
+    pub fn channel_gain(&self, user: &str, index: u8) -> f32 {
+        self.gain_of(channel_key(user, index))
+    }
+
+    fn gain_of(&self, key: u64) -> f32 {
+        self.gains.iter().find(|g| g.0 == key).map_or(NEW_CHANNEL_GAIN, |g| g.1)
+    }
+
+    /// Sets a remote channel's volume; not for the audio thread.
+    pub fn set_channel_gain(&mut self, user: &str, index: u8, gain: f32) {
+        let key = channel_key(user, index);
+        match self.gains.iter().position(|g| g.0 == key) {
+            Some(i) => self.gains[i].1 = gain,
+            None if self.gains.len() < GAINS => self.gains.push((key, gain)),
+            None => {}
+        }
     }
 
     pub fn status(&self) -> Status {
@@ -236,11 +270,12 @@ impl Effect for Ninjam {
             }
             for interval in &link.playing {
                 let Some(data) = interval.data.get() else { continue };
+                let gain = self.gain_of(interval.key) * self.remote;
                 for (k, (l, r)) in left[range.clone()].iter_mut().zip(&mut right[range.clone()]).enumerate() {
                     let at = 2 * (link.pos + k);
                     if let Some(s) = data.get(at..at + 2) {
-                        *l += s[0] * self.remote;
-                        *r += s[1] * self.remote;
+                        *l += s[0] * gain;
+                        *r += s[1] * gain;
                     }
                 }
             }
@@ -282,6 +317,12 @@ mod tests {
         fx.process(&mut l, &mut r, &context());
         assert!(l.iter().all(|&v| v == 0.5) && r.iter().all(|&v| v == 0.25));
         assert_eq!(fx.status(), Status::Closed);
+        assert_eq!(fx.login().map(|l| l.host.as_str()), Some("127.0.0.1"));
+        assert_eq!(fx.channel_gain("x@10.0.0.2", 0), NEW_CHANNEL_GAIN);
+        fx.set_channel_gain("x@10.0.0.2", 0, 0.5);
+        assert_eq!(fx.channel_gain("x@10.0.0.2", 0), 0.5);
+        assert_eq!(fx.channel_gain("x@10.0.0.2", 1), NEW_CHANNEL_GAIN);
+        assert_eq!(fx.save_state().unwrap(), MARKERS, "REAPER keeps no login or channel volumes");
     }
 
     #[test]
@@ -341,7 +382,7 @@ mod tests {
         // b plays a's first interval during its own second or third, one interval later.
         let loud = |s: &[f32]| s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(loud(&heard[..rate as usize / 2]) < 1e-6, "b heard something before a's first interval ended");
-        assert!(loud(&heard[2 * rate as usize..3 * rate as usize]) > 0.25, "b did not hear a");
+        assert!(loud(&heard[2 * rate as usize..3 * rate as usize]) > 0.25 * NEW_CHANNEL_GAIN, "b did not hear a");
         assert!(!uploads.iter().any(|u| u.user == BOT));
     }
 
@@ -353,6 +394,7 @@ mod tests {
         let server = Server::start(Config { bpm: 240, bpi: 4, ..Default::default() }, 0).unwrap();
         let mut fx = Ninjam::new(&MARKERS, rate, true);
         fx.metronome = 0.0;
+        fx.set_channel_gain(BOT, 0, 1.0);
         let login = Login { host: server.addr.to_string(), user: "me".into(), anonymous: true, ..Default::default() };
         fx.connect(login).unwrap();
         wait("the login", || matches!(fx.status(), Status::Connected(_)) && fx.tempo() == (240, 4));

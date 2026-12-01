@@ -278,6 +278,7 @@ struct Inbox {
     audio: rtrb::Producer<f32>,
     midi: rtrb::Producer<u32>,
     channels: Arc<AtomicU64>,
+    heard: Arc<AtomicU64>,
 }
 
 /// The one socket listening on a port, shared by every receiver in the process.
@@ -315,6 +316,7 @@ impl Hub {
                 };
                 for inbox in inboxes.iter_mut().filter(|b| b.identifier == identifier) {
                     inbox.channels.store(channels.min(MAX_CHANNELS) as u64, Ordering::Relaxed);
+                    inbox.heard.fetch_add(frames as u64, Ordering::Relaxed);
                     let Ok(chunk) = inbox.audio.write_chunk_uninit(frames * MAX_CHANNELS) else { continue };
                     chunk.fill_from_iter(
                         (0..frames)
@@ -372,6 +374,7 @@ struct Receiver {
     audio: rtrb::Consumer<f32>,
     midi: rtrb::Consumer<u32>,
     channels: Arc<AtomicU64>,
+    heard: Arc<AtomicU64>,
     playing: bool,
 }
 
@@ -382,9 +385,17 @@ impl Receiver {
         let (audio, audio_out) = rtrb::RingBuffer::new(sample_rate as usize * RING_SECONDS * MAX_CHANNELS);
         let (midi, midi_out) = rtrb::RingBuffer::new(8192);
         let channels = Arc::new(AtomicU64::new(0));
-        let inbox = Inbox { id, identifier: identifier.as_bytes().to_vec(), audio, midi, channels: channels.clone() };
+        let heard = Arc::new(AtomicU64::new(0));
+        let inbox = Inbox {
+            id,
+            identifier: identifier.as_bytes().to_vec(),
+            audio,
+            midi,
+            channels: channels.clone(),
+            heard: heard.clone(),
+        };
         hub.inboxes.lock().unwrap_or_else(|e| e.into_inner()).push(inbox);
-        Self { hub, id, audio: audio_out, midi: midi_out, channels, playing: false }
+        Self { hub, id, audio: audio_out, midi: midi_out, channels, heard, playing: false }
     }
 
     /// Adds the next `n` frames of the stream to `out(channel, frame, sample)`. Playback
@@ -490,6 +501,20 @@ impl Stream {
     /// Blocks a sender could not hand to its thread because the ring was full.
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// A receiver's count of frames that arrived for its identifier so far and the channels
+    /// of the last datagram; `None` unless it listens.
+    pub fn received(&self) -> Option<(u64, usize)> {
+        match &self.link {
+            Link::Receive(rx) => Some((rx.heard.load(Ordering::Relaxed), rx.channels.load(Ordering::Relaxed) as usize)),
+            _ => None,
+        }
+    }
+
+    /// Whether the network side runs: enabled, and in the live engine.
+    pub fn linked(&self) -> bool {
+        !matches!(self.link, Link::Off)
     }
 
     fn connect(&mut self) {
@@ -781,5 +806,9 @@ mod tests {
             assert!((l - signal(first + k)).abs() < 1e-7 && (r + signal(first + k)).abs() < 1e-7, "frame {k}");
         }
         assert_eq!(midi.iter().map(|m| (m.0, m.1)).collect::<Vec<_>>(), [(5, [0x90, 60, 100])]);
+        let (frames, channels) = rx.received().unwrap();
+        assert!(frames >= 2048 && channels == 2, "{frames} frames of {channels} channels");
+        assert_eq!(other.received(), Some((0, 0)));
+        assert_eq!(tx.received(), None);
     }
 }
