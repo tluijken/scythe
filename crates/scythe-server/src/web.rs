@@ -50,6 +50,7 @@ pub const FILES: &[(&str, &[u8])] = web![
     "js/mixes.js",
     "js/setlist-editor.js",
     "js/files.js",
+    "js/tuner.js",
     "vendor/preact-htm.js",
     "vendor/LICENSE-htm.txt",
     "vendor/LICENSE-preact.txt",

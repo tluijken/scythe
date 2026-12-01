@@ -7,6 +7,7 @@ import { formatClock } from "./format.js";
 import { SetlistManager } from "./setlist-editor.js";
 import { Unavailable } from "./monitor.js";
 import { useStoreValue } from "./store.js";
+import { TunerButton } from "./tuner.js";
 import { FullscreenButton, Icon, Logo, Modal, OfflineVeil, StatusPill, Switch } from "./ui.js";
 
 // The projects of the server's live folder (`--live`), one per band, and the one open.
@@ -159,6 +160,7 @@ export function SetlistPage({ client, store }) {
       <label class="auto-advance"><span>Count-in</span>
         <${Switch} on=${!!countIn} title="Count each song in with the metronome" onChange=${(on) => run(setlistCommands.countIn(on), { countIn: on })} /></label>
       <button class="btn big" onClick=${() => setEditing(true)}><${Icon} name="list" size=${18} />Edit</button>
+      <${TunerButton} client=${client} status=${status} label="Tuner" />
       <${StatusPill} status=${status} />
       <${FullscreenButton} />
     </header>

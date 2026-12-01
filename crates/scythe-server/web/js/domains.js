@@ -305,3 +305,41 @@ export function agoText(ms, now) {
   if (s < 3600) return `${Math.floor(s / 60)} min`;
   return `${Math.floor(s / 3600)} h`;
 }
+
+// Tuners (ScyTune, ReaTune) as `tuner.read` and the `tuner` event list them.
+
+// Within this many cents a string counts as in tune.
+export const IN_TUNE_CENTS = 5;
+
+// What a tuner goes by: its track's name, "Track 3" when the track has none.
+export function tunerLabel(tuner, tuners = []) {
+  const name = tuner.track_name?.trim() || `Track ${tuner.track_index + 1}`;
+  const onTrack = tuners.filter((t) => t.track === tuner.track);
+  if (onTrack.length < 2) return name;
+  return `${name} ${onTrack.findIndex((t) => tunerKey(t) === tunerKey(tuner)) + 1}`;
+}
+
+// Names one tuner across readings and project changes.
+export function tunerKey(tuner) {
+  return [tuner.track, tuner.chain, ...(tuner.inside || []), tuner.fx_index].join(":");
+}
+
+// The tuner `key` names, else the first.
+export function pickTuner(tuners, key) {
+  return tuners.find((t) => tunerKey(t) === key) || tuners[0] || null;
+}
+
+// "A#3" as its letter and sign, and octave: `{ name: "A#", octave: "3" }`.
+export function splitNote(note) {
+  const m = /^([A-G][#b]?)(-?\d+)$/.exec(note || "");
+  return m ? { name: m[1], octave: m[2] } : { name: note || "", octave: "" };
+}
+
+// Where the needle stands for `cents`, 0 (50 flat) to 1 (50 sharp).
+export function needlePosition(cents) {
+  return Math.min(1, Math.max(0, (cents + 50) / 100));
+}
+
+export function inTune(cents) {
+  return Math.abs(cents) <= IN_TUNE_CENTS;
+}

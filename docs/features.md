@@ -810,8 +810,14 @@ needed on stage, no Node toolchain to build it):
 | Page | For |
 |---|---|
 | `/` | the session editor (desktop, tablet): transport with bars and tempo, arrange view with waveforms on items (move, split, delete), markers and regions, a tempo lane (drag a tempo or time signature marker, double-tap to edit or add) and the tempo map, track headers, mixer with meters, sends, effects with their parameters, undo and redo, a file browser to open and save projects, monitor mixes (a wizard like the desktop one: musician, sources, own sources, output, limiter; copy, rename, delete, output, limiter, sources), setlists (make, rename, duplicate, delete, add songs, drag to reorder, import and export text, auto-advance) and access links with QR codes |
-| `/monitor` | "more me" on a musician's phone: pick your monitor mix (remembered per device), a big more-me knob, a fader and mute per source, a click fader, the mix's meter, a full-screen button; nothing else of the session |
-| `/setlist` | the drummer's tablet: now playing and next up in large type, progress with cue ticks, big previous / play-stop / next, the setlist's songs to cue with a tap, the count-in beats and a count-in switch, an Edit button opening the same setlist editor as `/` (closing it saves the project), and with a live folder (`--live`) a button with the band's name to open another band's project; in landscape it fits the screen without scrolling (only the song list scrolls), and a button puts it full screen |
+| `/monitor` | "more me" on a musician's phone: pick your monitor mix (remembered per device), a big more-me knob, a fader and mute per source, a click fader, the mix's meter, a tuner, a full-screen button; nothing else of the session |
+| `/setlist` | the drummer's tablet: now playing and next up in large type, progress with cue ticks, big previous / play-stop / next, the setlist's songs to cue with a tap, the count-in beats and a count-in switch, an Edit button opening the same setlist editor as `/` (closing it saves the project), and with a live folder (`--live`) a button with the band's name to open another band's project, a Tuner button; in landscape it fits the screen without scrolling (only the song list scrolls), and a button puts it full screen |
+
+Both pages show a tuner button when the project has a ScyTune (ReaTune) on a track: it opens
+the note in large type, green when within 5 cents, a cents needle with the in-tune zone and the
+frequency, read about 20 times a second while it is open (`tuner.read`, the `tuner` event). With
+more than one ScyTune, pick the track (its name, or "Track 3" for one without); the device
+remembers the pick. Without a ScyTune the button is not there.
 
 The monitor and setlist pages appear once the server offers monitor mixes (`mix.*`) and
 setlists (`setlist.*`); against an older server they say so instead.
@@ -832,8 +838,8 @@ mix): a phone scans its code and is in, without typing anything.
 
 | Link | Opens | May |
 |---|---|---|
-| musician | `/monitor`, locked to their mix | read and change their own monitor mix (levels, pans, mutes, more me, its volume); see the transport and setlist status; nothing else |
-| stage | `/setlist` | play the setlist: choose, cue, play, stop, next, previous, auto-advance, count-in; plain play and stop; make and edit setlists (everything `setlist.*` but `marker_actions`) and save them to the project's own file; switch between the live folder's projects |
+| musician | `/monitor`, locked to their mix | read and change their own monitor mix (levels, pans, mutes, more me, its volume); see the transport and setlist status; read the tuners; nothing else |
+| stage | `/setlist` | play the setlist: choose, cue, play, stop, next, previous, auto-advance, count-in; plain play and stop; make and edit setlists (everything `setlist.*` but `marker_actions`) and save them to the project's own file; switch between the live folder's projects; read the tuners |
 
 Scythe checks every command against the link's role on the session's side, so a link cannot do
 more by calling the API itself, and its WebSocket only carries what the role needs (a

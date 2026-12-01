@@ -48,6 +48,12 @@ project). With `live` set to a folder holding a subfolder per band (`live/The He
 `live/Condolence/live-set.RPP`), the setlist page shows the band's name top left: tap it to open
 another band's project. The project open until then is saved first.
 
+A ReaTune on an input track (correction off, as a guitar and bass tuner) shows up on both
+pages: the tuner button (a tuning fork on `/monitor`, "Tuner" on `/setlist`) opens the note big
+enough to read at arm's length, a cents needle that turns green within 5 cents, and the
+frequency. With several ReaTunes, pick the track; each phone remembers its pick. The tuner
+only reads what the effect detects, so it costs the audio nothing.
+
 ## Running as a service
 
 ```sh

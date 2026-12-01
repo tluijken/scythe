@@ -1,6 +1,6 @@
 import { equal, test } from "./harness.js";
 import { ApiError } from "../js/api.js";
-import { AGENT_ACTIVE_MS, agentLight, agentMarks, agoText, countInLabel, detector, healthLine, normalizeMix, normalizeMixes, normalizeSetlists, normalizeStatus, pickMix, songProgress } from "../js/domains.js";
+import { AGENT_ACTIVE_MS, agentLight, agentMarks, agoText, countInLabel, detector, healthLine, normalizeMix, normalizeMixes, normalizeSetlists, normalizeStatus, inTune, needlePosition, pickMix, pickTuner, songProgress, splitNote, tunerKey, tunerLabel } from "../js/domains.js";
 
 test("a domain the server does not know is detected once", async () => {
   let calls = 0;
@@ -98,4 +98,26 @@ test("the agent light follows the activity and fades", () => {
   equal(agentLight(failed, marks, 9100), "busy", "a failure seen before does not light it again");
   equal(agoText(1000, 2000), "now");
   equal(agoText(0, 75_000), "1 min");
+});
+
+test("tuners go by their track, numbered when a track has two", () => {
+  const unnamed = { track: 7, track_index: 2, track_name: "", chain: "track", fx_index: 1, pitch: null };
+  const bass = { track: 9, track_index: 3, track_name: "Bass", chain: "track", fx_index: 0, pitch: null };
+  const bassIn = { ...bass, chain: "input" };
+  equal(tunerLabel(unnamed, [unnamed]), "Track 3");
+  equal(tunerLabel(bass, [unnamed, bass]), "Bass");
+  equal(tunerLabel(bassIn, [unnamed, bass, bassIn]), "Bass 2");
+  equal(pickTuner([unnamed, bass], tunerKey(bass)), bass);
+  equal(pickTuner([unnamed, bass], "gone"), unnamed);
+  equal(pickTuner([], null), null);
+});
+
+test("a note reads as its name and octave, and the needle spans 50 cents each way", () => {
+  equal(splitNote("A#3"), { name: "A#", octave: "3" });
+  equal(splitNote("C-1"), { name: "C", octave: "-1" });
+  equal(needlePosition(0), 0.5);
+  equal(needlePosition(-50), 0);
+  equal(needlePosition(80), 1);
+  equal(inTune(4.9), true);
+  equal(inTune(-6), false);
 });

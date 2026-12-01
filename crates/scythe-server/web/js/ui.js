@@ -48,6 +48,7 @@ const ICONS = {
   download: `<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>`,
   expand: `<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>`,
   shrink: `<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>`,
+  tuner: `<path d="M9 3v7a3 3 0 0 0 6 0V3"/><path d="M12 13v8"/>`,
 };
 
 // Full screen for a stage tablet or phone: the browser's bars out of the way. A page served over
