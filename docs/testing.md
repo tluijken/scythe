@@ -11,8 +11,11 @@ drive the app the way a user, a tablet or an AI agent does and take a few minute
 | `devbox run -- scripts/reaper-compare.sh` | ScyEQ-Pro in REAPER, with the plugin, against Scythe (below) | a few minutes after a build |
 | `devbox run -- scripts/reaper-count-in.sh` | count-in and pre-roll in REAPER on a private JACK dummy server, against the starts Scythe models ([verification](verification.md)); `BLOCK` sets the block size (1024), `RATE` the sample rate (48000), `ONLY` picks cases | about twelve minutes |
 
-`devbox run itest [filter]` passes the filter to both `cargo test` runs, so
+`devbox run itest [filter]` passes the filter to each of its `cargo test` runs, so
 `devbox run itest setlist` runs every integration test with "setlist" in its name.
+The corpus tests run in a `cargo test` of their own: they load every corpus project's media on
+the media threads the whole test process shares, and beside them the other tests' fixture
+media could take longer than those tests wait for it.
 
 The integration tests are left out of `cargo test --workspace`: the UI tests live in
 `crates/scythe-app/src/itest` behind the `itest` feature, and the process tests in

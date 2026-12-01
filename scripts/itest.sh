@@ -35,6 +35,9 @@ echo "corpus: ${SCYTHE_ITEST_CORPUS:-$HOME/music}; probes: ${SCYTHE_ITEST_PROBES
 
 cargo build -p scythe-server -p scythe-app -p scythe-mcp
 status=0
-cargo test -p scythe-app --features itest -- itest:: "$@" || status=1
+# The corpus tests load every corpus project's media on the media threads the whole process
+# shares; beside them the other tests' fixture media waited out its timeout.
+cargo test -p scythe-app --features itest -- itest:: --skip itest::corpus:: "$@" || status=1
+cargo test -p scythe-app --features itest -- itest::corpus:: "$@" || status=1
 cargo test -p scythe-itest --features itest -- "$@" || status=1
 exit $status
