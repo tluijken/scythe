@@ -4,6 +4,7 @@
 
 pub mod ninjam;
 pub(crate) mod params;
+pub(crate) mod pitch;
 pub mod reacast;
 pub mod reacomp;
 pub mod reacontrolmidi;
@@ -14,6 +15,7 @@ pub mod realimit;
 pub mod reaninjam;
 pub mod reastream;
 pub mod reasynth;
+pub mod reatune;
 pub mod reaverbate;
 pub mod reaxcomp;
 
@@ -231,6 +233,15 @@ pub static PLUGINS: &[StockPlugin] = &[
         "56535472656163726561636173740000",
         "SHOUTcast stream",
         |chunk, cx| boxed(reacast::Cast::new(chunk, cx.sample_rate, cx.hardware.is_some()), "ScyCast")
+    ),
+    stock!(
+        "ReaTune",
+        "ScyTune",
+        "reatune.vst.so",
+        1919251566,
+        "5653547265746E72656174756E650000",
+        "tuner",
+        |chunk, cx| boxed(reatune::Tune::from_reatune(chunk, cx.sample_rate), "ScyTune")
     ),
 ];
 

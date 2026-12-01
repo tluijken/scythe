@@ -289,8 +289,8 @@ measured.
   it cannot null. Multichannel modes of these plugins (beyond the stereo pair and a sidechain)
   and gain-reduction metering are not there. ReaGate and ReaComp states written by earlier
   Scythe versions carry a header REAPER ignores; they get REAPER's header once edited.
-- Plugins that are not installed as Linux plugins (ReaTune, the Windows/macOS VST 3s in the
-  corpus such as Amp Room) pass audio through; the inspector says so per slot.
+- Plugins that are not installed as Linux plugins (the Windows/macOS VST 3s in the corpus such
+  as Amp Room) pass audio through; the inspector says so per slot.
 - Plugin scanning: REAPER keeps its CLAP cache in `reaper-clap-linux-x86_64.ini` (a section per
   file with two file times, then `id=instrument|name (vendor)`) and reads LV2 anew at every
   start (about 2 s for LSP Plugins); Scythe keeps its own JSON caches instead, since they also
@@ -310,7 +310,7 @@ measured.
   not decoded. ReaInsert's ping-detected delay takes effect when the chain is next rebuilt (an
   edit or reload), and the ping is a -6 dB click detected above -20 dB. Not emulated (Scythe
   hosts REAPER's own Linux binaries when they are on the VST path, otherwise the slots pass
-  audio through): ReaPitch (its default algorithm is the project's, élastique), ReaTune,
+  audio through): ReaPitch (its default algorithm is the project's, élastique),
   ReaVocode, ReaVoice, ReaSynDr (its snare's noise differs between REAPER's own renders, so it
   cannot null) and ReaSurround/ReaSurroundPan.
 - Network stock plugins (ScyStream, ScyNINJAM, ScyCast) only use the network in the live
@@ -326,6 +326,13 @@ measured.
   ScyNINJAM encode with `lame` and `oggenc` (as renders do), so their streams are not REAPER's
   bytes; ScyCast speaks SHOUTcast 1 only, as ReaCast does, and has no window for its text
   fields yet.
+- ReaTune: with correction off (every ReaTune in the corpus) audio passes untouched, as in
+  REAPER. Corrections follow REAPER's pitch curve (window grid, attack, scale, reference) but
+  only its simple windowed shifter is REAPER's own: élastique (its default), SoundTouch, Rubber
+  Band and the rest use Scythe's grain shifter, so corrected audio does not null, and Scythe's
+  pitch detector is its own (within about a cent of REAPER's curve on steady notes, ten on a
+  fast glide). Its MIDI note output, manual correction and the options that did not change
+  REAPER's output in the probes are kept in the state but not acted on.
 - The master play-rate envelope (`MASTERPLAYSPEEDENV`) is kept but not applied; REAPER evaluates
   it per block. FX parameter envelopes are not retimed by the project play rate or by tempo
   edits. Resampled stretch markers at play rates other than 1 and sloped markers do not null

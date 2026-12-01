@@ -239,6 +239,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   | ScyDelay | ReaDelay | ScyFir | ReaFIR |
   | ScyInsert | ReaInsert | ScyStream | ReaStream |
   | ScyNINJAM | ReaNINJAM | ScyCast | ReaCast |
+  | ScyTune | ReaTune | | |
 
   ScyEQ, ScyVerb, ScySampler and ScyDelay settings stored in projects play through built-in equivalents (the sampler receives the track's MIDI, live input
   and MIDI an earlier effect sends; musical delay lengths follow the tempo map), as do the
@@ -273,6 +274,10 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   REAPER's state, keep their sockets and encoders on threads of their own (the audio thread
   only hands samples over lock-free rings), and touch the network only in the live engine and
   only when the project's settings (enabled, broadcast) or a connect say so.
+- **Pitch stock effects**: ScyTune detects the pitch of its input (note, cents and frequency for a tuner, read
+  from the effect) and, with ReaTune's automatic correction on, pulls it to the nearest note of
+  its scale over its window grid and attack as REAPER does; REAPER's simple windowed shifter is
+  reproduced, its others are stood in for by Scythe's own.
 - **Built-ins**: The same effects are offered as built-ins in the plugin browser (equalizer, gate,
   compressor, delay, convolution reverb, limiter, multiband compressor) with editable parameters
   (the inspector's parameter rows, `fx.params` and `fx.set_param`), and are saved in REAPER's own

@@ -110,6 +110,30 @@ fn drums(rng: &mut Rng) -> Vec<[f64; 2]> {
     x
 }
 
+/// Five seconds for the pitch effects: an in-tune A4, harmonic notes off pitch (452 and 301
+/// Hz), noise, silence and a glide with vibrato.
+fn pitched(rng: &mut Rng) -> Vec<[f64; 2]> {
+    let mut phase = 0.0;
+    (0..5 * SR)
+        .map(|i| {
+            let t = i as f64 / SR as f64;
+            let hz = match t {
+                t if t < 1.0 => 440.0,
+                t if t < 2.0 => 452.0,
+                t if t < 3.0 => 301.0,
+                t if t < 3.75 => return [0.1 * rng.uniform(); 2],
+                t if t < 3.9 => return [0.0; 2],
+                t => 200.0 * 2f64.powf((t - 3.9) / 1.1) * (1.0 + 0.01 * (2.0 * PI * 5.0 * t).sin()),
+            };
+            phase += 2.0 * PI * hz / SR as f64;
+            let pure = t < 1.0;
+            let v =
+                if pure { 0.4 * phase.sin() } else { (1..6).map(|k| 0.3 * (k as f64 * phase).sin() / k as f64).sum() };
+            [v, 0.8 * v]
+        })
+        .collect()
+}
+
 fn dc_steps() -> Vec<[f64; 2]> {
     (0..SR).map(|i| if (SR * 3 / 10..SR * 7 / 10).contains(&i) { [0.5; 2] } else { [0.1; 2] }).collect()
 }
@@ -157,7 +181,16 @@ fn signals() -> Vec<(&'static str, Vec<[f64; 2]>)> {
     }
     let mut imp = vec![[0.0; 2]; SR];
     imp[SR / 10] = [0.5; 2];
-    vec![("main", main), ("key", key), ("ramp", ramp), ("lim", lim), ("bursts", bursts), ("steps", steps), ("imp", imp)]
+    vec![
+        ("main", main),
+        ("key", key),
+        ("ramp", ramp),
+        ("lim", lim),
+        ("bursts", bursts),
+        ("steps", steps),
+        ("imp", imp),
+        ("pitched", pitched(&mut rng)),
+    ]
 }
 
 fn template(dir: &Path, name: &str, seconds: usize, sidechain: bool) -> String {
@@ -283,6 +316,20 @@ local function set_vst_full(tr, b64)
   end
   reaper.SetTrackStateChunk(tr, table.concat(out, "\n"), false)
 end
+-- Replaces every base64 line of the last VST but the program line after its state.
+local function set_vst_state(tr, b64)
+  local _, c = reaper.GetTrackStateChunk(tr, "", false)
+  local lines = {}
+  for l in (c .. "\n"):gmatch("([^\n]*)\n") do lines[#lines + 1] = l end
+  local vst, close
+  for i, l in ipairs(lines) do if l:match("^%s*<VST") then vst = i end end
+  for i = vst + 1, #lines do if lines[i]:match("^%s*>%s*$") then close = i break end end
+  local out = {}
+  for i, l in ipairs(lines) do
+    if i == vst + 1 then out[#out + 1] = b64 elseif i <= vst or i >= close - 1 then out[#out + 1] = l end
+  end
+  reaper.SetTrackStateChunk(tr, table.concat(out, "\n"), false)
+end
 for line in io.lines(os.getenv("LIST")) do
   local name, fxname, tpl, spec = line:match("^([^;]+);([^;]+);([^;]+);?(.*)$")
   if name then
@@ -295,6 +342,7 @@ for line in io.lines(os.getenv("LIST")) do
         local k, v = item:match("^([^=]+)=(.*)$")
         if k == "chunk" then set_vst_data(tr, v)
         elseif k == "full" then set_vst_full(tr, v)
+        elseif k == "state" then set_vst_state(tr, v)
         elseif k:sub(1, 1) == "e" then
           local env = reaper.GetFXEnvelope(tr, fx, tonumber(k:sub(2)), true)
           for t, val, shape in v:gmatch("([^:,]+):([^:,]+):([^:,]+)") do
@@ -388,6 +436,30 @@ fn reafir_state(points: &[(f32, f32)], fft: u32, mode: u32, gain: f32) -> String
         b.extend(w.to_le_bytes());
     }
     vst_state(b"rfer", &b)
+}
+
+/// A VST state with the header REAPER writes for `header` (base64), its size set for `data`.
+fn state_with_header(header: &str, data: &[u8]) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut b = b64.decode(header).unwrap();
+    let at = b.len() - 12;
+    b[at..at + 4].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    b.extend(data);
+    b64.encode(b)
+}
+
+/// ReaTune's state: its default words with some replaced.
+fn reatune_state(words: &[(usize, u32)]) -> String {
+    let mut w = scythe_engine::stock::reatune::DEFAULTS;
+    for &(i, v) in words {
+        w[i] = v;
+    }
+    let data: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+    state_with_header(
+        "bnRlcu5e7f4EAAAAAQAAAAAAAAACAAAAAAAAAAQAAAAAAAAACAAAAAAAAAACAAAAAQAAAAAAAAACAAAAAAAAAGgAAAABAAAAAAAQAA==",
+        &data,
+    )
 }
 
 /// ReaVerb's state: wet and dry gains, then modules as (tag, floats).
@@ -656,6 +728,21 @@ fn cases() -> Vec<String> {
     for (name, env) in [("ramp", "0:0.5:0 0.5:0.125:0 1:0.5:0"), ("step", "0:0.5:1 0.5:0.25:1")] {
         let env = env.replace(' ', ",");
         add(&format!("fir_env_{name}"), fir, "main", &format!("full={} e4={env}", reafir_state(lines, 4096, 0, 1.0)));
+    }
+    // ReaTune: correction off (the corpus's states), then on with each shifter, window,
+    // attack and scale. Words: 2 window ms, 3 reference, 4 correct, 5 scale, 6 attack, 18 shifter.
+    for (name, words) in [
+        ("off", &[][..]),
+        ("corpus", &[(2, 200), (23, 648), (24, 1059), (25, 16)][..]),
+        ("reference432", &[(3, 432)][..]),
+        ("correct", &[(4, 1)][..]),
+        ("correct_soundtouch", &[(4, 1), (18, 0)][..]),
+        ("correct_windowed", &[(4, 1), (18, 0x0002_0000)][..]),
+        ("correct_fast", &[(4, 1), (18, 0x0002_0000), (2, 10), (6, 100)][..]),
+        ("correct_slow", &[(4, 1), (18, 0x0002_0000), (2, 100), (6, 1000)][..]),
+        ("correct_cmajor", &[(4, 1), (18, 0x0002_0000), (5, 0b0101_1010_1101)][..]),
+    ] {
+        add(&format!("tune_{name}"), "ReaTune", "pitched", &format!("state={}", reatune_state(words)));
     }
     c
 }

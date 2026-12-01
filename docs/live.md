@@ -164,7 +164,7 @@ on both makes this easy), then:
 Per project it prints how many times faster than real time it renders, and the CPU figure,
 overruns and 99th-percentile block time while playing on a silent clock at 128 and 64 frames
 (`--blocks`, `--start`, `--seconds` change that), and lists effects that do not run: a missing
-file, or a plugin Scythe has no built-in version of (ReaTune). The projects are only read;
+file, or a plugin Scythe has no built-in version of. The projects are only read;
 what it writes goes to `/tmp/scythe-measure`. For the same table from the desktop, run it from
 a checkout with a release build: `devbox run -- scripts/pi/measure.sh …`.
 
