@@ -9,7 +9,9 @@ mod dynamics;
 mod eq;
 mod fir;
 mod misc;
+mod network;
 pub mod scythe_eq;
+mod tune;
 
 pub use scyeq_ui::model;
 
@@ -48,6 +50,10 @@ pub enum Kind {
     Synth,
     Insert,
     ControlMidi,
+    Stream,
+    Ninjam,
+    Cast,
+    Tune,
     ScytheEq,
 }
 
@@ -66,6 +72,10 @@ impl Kind {
             "ReaSynth" => Self::Synth,
             "ReaInsert" => Self::Insert,
             "ReaControlMIDI" => Self::ControlMidi,
+            "ReaStream" => Self::Stream,
+            "ReaNINJAM" => Self::Ninjam,
+            "ReaCast" => Self::Cast,
+            "ReaTune" => Self::Tune,
             _ => return None,
         })
     }
@@ -84,6 +94,10 @@ impl Kind {
             Self::Synth => "ScySynth",
             Self::Insert => "ScyInsert",
             Self::ControlMidi => "ScyControlMIDI",
+            Self::Stream => "ScyStream",
+            Self::Ninjam => "ScyNINJAM",
+            Self::Cast => "ScyCast",
+            Self::Tune => "ScyTune",
             Self::ScytheEq => "ScyEQ-Pro",
         }
     }
@@ -94,6 +108,10 @@ impl Kind {
             Self::Comp | Self::Gate | Self::Delay => vec2(760.0, 480.0),
             Self::Limit | Self::Verbate | Self::Verb | Self::Synth => vec2(680.0, 440.0),
             Self::Insert | Self::ControlMidi => vec2(560.0, 400.0),
+            Self::Stream => vec2(560.0, 420.0),
+            Self::Ninjam => vec2(720.0, 560.0),
+            Self::Cast => vec2(680.0, 520.0),
+            Self::Tune => vec2(640.0, 520.0),
             Self::ScytheEq => vec2(1180.0, 680.0),
         }
     }
@@ -266,6 +284,17 @@ pub struct FxEditor {
     pub(crate) eq: Option<Box<scyeq_ui::EditorState>>,
     /// EQ Match asked for a file and no file dialog could open.
     pub(crate) no_dialog: bool,
+    /// Text fields being typed in, by their key, until the text is taken.
+    drafts: HashMap<u64, String>,
+    /// Whether password fields show their text.
+    reveal: bool,
+    /// ScyNINJAM's login as typed, and what its last connect said.
+    login: Option<Box<scythe_engine::stock::ninjam::Login>>,
+    notice: Option<String>,
+    /// ScyStream's count of received frames and when it last grew.
+    heard: (u64, Option<Instant>),
+    /// ScyTune's last reading and when it was taken, held a moment for the display.
+    tuner: Option<(scythe_engine::stock::reatune::Detected, Instant)>,
 }
 
 impl std::fmt::Debug for FxEditor {
@@ -311,6 +340,12 @@ impl FxEditor {
             band: 0,
             eq: None,
             no_dialog: false,
+            drafts: HashMap::new(),
+            reveal: false,
+            login: None,
+            notice: None,
+            heard: (0, None),
+            tuner: None,
         }
     }
 
@@ -405,6 +440,12 @@ impl Ctx<'_> {
     /// Reads the effect as its stock type.
     pub fn read<T: 'static, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         self.inst.with(|e| e.as_any_mut().and_then(|a| a.downcast_mut::<T>()).map(f)).flatten()
+    }
+
+    /// Changes what the effect does outside its saved state (a NINJAM session), which is no
+    /// undo step.
+    pub fn act<T: 'static, R>(&mut self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        self.read(f)
     }
 
     /// Changes the effect as its stock type within the current gesture.
@@ -528,7 +569,7 @@ fn window(app: &mut ScytheApp, ui: &mut Ui, ed: &mut FxEditor) -> bool {
     .id(Id::unique(("fx-editor", &ed.owner, &ed.path)))
     .default_size(ed.kind.default_size())
     .min_size(vec2(380.0, 280.0))
-    .escape_closes(ed.controls.typing.is_none())
+    .escape_closes(ed.controls.typing.is_none() && !ctx.egui_wants_keyboard_input())
     .show(&ctx, &mut open, |ui| {
         let mut cx = Ctx { app, ed, inst, slot, params, values };
         body(&mut cx, ui);
@@ -599,10 +640,14 @@ fn body(cx: &mut Ctx, ui: &mut Ui) {
             Kind::Synth => misc::synth(cx, ui, content),
             Kind::Insert => misc::insert(cx, ui, content),
             Kind::ControlMidi => misc::control_midi(cx, ui, content),
+            Kind::Stream => network::stream(cx, ui, content),
+            Kind::Ninjam => network::ninjam(cx, ui, content),
+            Kind::Cast => network::cast(cx, ui, content),
+            Kind::Tune => tune::show(cx, ui, content),
             Kind::ScytheEq => scythe_eq::show(cx, ui, content),
         },
     }
-    if cx.ed.kind != Kind::ScytheEq {
+    if cx.ed.kind != Kind::ScytheEq && !ui.ctx().egui_wants_keyboard_input() {
         scyeq_ui::controls::keys(cx, ui);
     }
 }
@@ -761,6 +806,7 @@ pub(crate) fn switch_param(cx: &mut Ctx, ui: &mut Ui, rect: Rect, id: u32, label
     let on = cx.value(id) >= 0.5;
     let sw = Rect::from_min_size(pos2(rect.left(), rect.center().y - 10.0), vec2(34.0, 20.0));
     let resp = ui.interact(rect, Id::unique(("fx-ed-toggle", &cx.ed.owner, &cx.ed.path, id)), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
     let painter = ui.painter();
     painter.rect_filled(sw, CornerRadius::same(255), if on { ACCENT } else { theme::SWITCH_OFF });
     let knob_x = if on { sw.right() - 10.0 } else { sw.left() + 10.0 };

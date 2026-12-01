@@ -324,15 +324,15 @@ measured.
   engine: in offline renders a sender passes its input through and a receiver adds nothing,
   where REAPER streams during renders too. ScyStream plays a stream of another sample rate at
   the project's rate, and its receiver's buffering (a block plus 1024 frames, catching up past
-  half a second) is its own. ScyNINJAM has no window to choose a server yet (`Ninjam::connect`
-  takes the login; REAPER's ReaNINJAM keeps it in its own settings, not in the project),
-  uploads each interval once it ends rather than while it records, has one stereo local
-  channel, plays every remote channel at unity in the centre (REAPER's window showed -12 dB for
-  a new one), and its metronome click is its own sound; there is no chat, session archive or
-  server list. ScyCast and
-  ScyNINJAM encode with `lame` and `oggenc` (as renders do), so their streams are not REAPER's
-  bytes; ScyCast speaks SHOUTcast 1 only, as ReaCast does, and has no window for its text
-  fields yet.
+  half a second) is its own. ScyNINJAM's window remembers the login only while the effect runs (REAPER's
+  ReaNINJAM keeps its servers in its own settings, not in the project; Scythe keeps none), and
+  the remote channels' volumes last as long; it uploads each interval once it ends rather than
+  while it records, has one stereo local channel, plays remote channels in the centre with no
+  pan or mute of their own, and its metronome click is its own sound; there is no chat, session
+  archive or server list. ScyCast and ScyNINJAM encode with `lame` and `oggenc` (as renders
+  do), so their streams are not REAPER's bytes; ScyCast speaks SHOUTcast 1 only, as ReaCast
+  does. The editors of these effects and of ScyTune are the desktop app's; the web UI shows
+  their parameters only.
 - ReaPitch: its simple windowed mode is REAPER's own algorithm and nulls for upward shifts
   (within 1e-7) and 50 ms windows shifting down (within 2e-4); longer windows shifting down part
   from REAPER after a while. élastique (its default, licensed and closed), SoundTouch, Rubber
@@ -349,7 +349,7 @@ measured.
   Band and the rest use Scythe's grain shifter, so corrected audio does not null, and Scythe's
   pitch detector is its own (within about a cent of REAPER's curve on steady notes, ten on a
   fast glide). Its MIDI note output, manual correction and the options that did not change
-  REAPER's output in the probes are kept in the state but not acted on.
+  REAPER's output in the probes are kept in the state but not acted on (nor offered in its editor).
 - The master play-rate envelope (`MASTERPLAYSPEEDENV`) is kept but not applied; REAPER evaluates
   it per block. FX parameter envelopes are not retimed by the project play rate or by tempo
   edits. Resampled stretch markers at play rates other than 1 and sloped markers do not null

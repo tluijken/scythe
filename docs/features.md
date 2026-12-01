@@ -283,10 +283,21 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   REAPER's state, keep their sockets and encoders on threads of their own (the audio thread
   only hands samples over lock-free rings), and touch the network only in the live engine and
   only when the project's settings (enabled, broadcast) or a connect say so.
+  Each has an editor window (Edit on the FX slot): ScyStream's mode, identifier, destination
+  and channels, with whether a stream arrives; ScyNINJAM's server, user name, password and
+  anonymous login, connect and disconnect with the server's answer, the tempo, interval and
+  beat with the metronome, and the other players' channels with a volume each (-12 dB for a
+  new one, as REAPER); ScyCast's server, port, password, stream name, genre, URL, title,
+  bitrate, sample rate and channels with the broadcast switch, its connection and the bytes
+  sent. Passwords stay hidden until shown. What the editors change is saved in REAPER's state
+  (REAPER keeps no NINJAM login) and undoes like any FX edit; the network threads take the
+  change, never the audio thread.
 - **Pitch stock effects**: ScyTune detects the pitch of its input (note, cents and frequency for a tuner, read
   from the effect) and, with ReaTune's automatic correction on, pulls it to the nearest note of
   its scale over its window grid and attack as REAPER does; REAPER's simple windowed shifter is
-  reproduced, its others are stood in for by Scythe's own. ScyPitch (ReaPitch) runs any number
+  reproduced, its others are stood in for by Scythe's own. Its editor shows a tuner (note, cents
+  and Hz) over the correction's settings: on or off, reference A4, the notes it may land on,
+  attack, window and pitch shifter, saved in REAPER's state. ScyPitch (ReaPitch) runs any number
   of shifters with their shift, volume and pan, mono or stereo, with wet and dry: REAPER's simple
   windowed mode as REAPER runs it, élastique and the other modes through Scythe's grain shifter.
   ScyVoice (ReaVoice) plays a copy of the input per MIDI note it receives, shifted by the note's
