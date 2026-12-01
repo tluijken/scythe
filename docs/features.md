@@ -240,6 +240,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   | ScyInsert | ReaInsert | ScyStream | ReaStream |
   | ScyNINJAM | ReaNINJAM | ScyCast | ReaCast |
   | ScyTune | ReaTune | ScyPitch | ReaPitch |
+  | ScyVoice | ReaVoice | | |
 
   ScyEQ, ScyVerb, ScySampler and ScyDelay settings stored in projects play through built-in equivalents (the sampler receives the track's MIDI, live input
   and MIDI an earlier effect sends; musical delay lengths follow the tempo map), as do the
@@ -280,6 +281,9 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   reproduced, its others are stood in for by Scythe's own. ScyPitch (ReaPitch) runs any number
   of shifters with their shift, volume and pan, mono or stereo, with wet and dry: REAPER's simple
   windowed mode as REAPER runs it, élastique and the other modes through Scythe's grain shifter.
+  ScyVoice (ReaVoice) plays a copy of the input per MIDI note it receives, shifted by the note's
+  distance from the centre note, with REAPER's envelope, velocity levels, voice count, MIDI
+  channel and 96 ms lookahead.
 - **Built-ins**: The same effects are offered as built-ins in the plugin browser (equalizer, gate,
   compressor, delay, convolution reverb, limiter, multiband compressor) with editable parameters
   (the inspector's parameter rows, `fx.params` and `fx.set_param`), and are saved in REAPER's own

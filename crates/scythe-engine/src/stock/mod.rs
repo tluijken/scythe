@@ -18,6 +18,7 @@ pub mod reastream;
 pub mod reasynth;
 pub mod reatune;
 pub mod reaverbate;
+pub mod reavoice;
 pub mod reaxcomp;
 
 use std::path::Path;
@@ -252,6 +253,15 @@ pub static PLUGINS: &[StockPlugin] = &[
         "56535472657063726561706974636800",
         "pitch shifter",
         |chunk, cx| boxed(reapitch::Pitch::from_reapitch(chunk, cx.sample_rate), "ScyPitch")
+    ),
+    stock!(
+        "ReaVoice",
+        "ScyVoice",
+        "reavoice.vst.so",
+        1919252067,
+        "56535472657663726561766F69636500",
+        "voice multiplier",
+        |chunk, cx| boxed(reavoice::Voices::from_reavoice(chunk, cx.sample_rate), "ScyVoice")
     ),
 ];
 

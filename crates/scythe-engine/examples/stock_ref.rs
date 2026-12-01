@@ -490,6 +490,32 @@ fn reapitch_state(mono: u32, mode: u32, wet: f32, dry: f32, shifters: &[PitchShi
     state_with_header("Y3Blcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAIAAAABAAAAAAAAAAIAAAAAAAAATAAAAAEAAAAAABAA", &b)
 }
 
+/// ReaVoice's state: two words, the parameter count, then its parameters.
+fn reavoice_state(params: &[f32]) -> String {
+    let mut b: Vec<u8> = [0u32, u32::MAX, params.len() as u32].iter().flat_map(|w| w.to_le_bytes()).collect();
+    b.extend(params.iter().flat_map(|v| v.to_le_bytes()));
+    state_with_header("Y3Zlcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAIAAAABAAAAAAAAAAIAAAAAAAAAMAAAAAEAAAAAABAA", &b)
+}
+
+/// The pitched material with notes for ReaVoice beside it on the same track: the centre note,
+/// a fifth up, a chord, a quiet octave and a note on channel 2.
+fn voice_template(dir: &Path) -> String {
+    let notes: Notes = vec![
+        (960, 1920, 60, 100),
+        (4800, 1920, 67, 100),
+        (6000, 1440, 55, 127),
+        (6000, 1440, 64, 64),
+        (7700, 700, 72, 1),
+    ];
+    let midi = midi_template(dir, &notes, &[(8800, "91 3c 50"), (9400, "81 3c 00")]);
+    let item = midi.find("    <ITEM").unwrap();
+    let end = midi.rfind("  >\n>").unwrap();
+    let mut t = template(dir, "pitched", 5, false);
+    let at = t.rfind("  >\n>").unwrap();
+    t.insert_str(at, &midi[item..end]);
+    t
+}
+
 /// ReaVerb's state: wet and dry gains, then modules as (tag, floats).
 fn reaverb_state(wet: f32, dry: f32, modules: &[(&str, &[f32])]) -> String {
     let mut b: Vec<u8> =
@@ -805,6 +831,24 @@ fn cases() -> Vec<String> {
         let spec = format!("state={}", reapitch_state(mono, mode, wet, dry, &shifters));
         add(&format!("pitch_{name}"), "ReaPitch", "pitched", &spec);
     }
+    // ReaVoice: wet, dry, minvol, maxvox, attack, sustain, release, MIDI channel, centre note.
+    let voice = [1.0, 0.0, 1e-4, 0.0, 0.005, 0.0, 0.025, 0.0, 0.472_440_96];
+    for (name, changes) in [
+        ("base", &[][..]),
+        ("voices8", &[(3, 1.0)][..]),
+        ("dry", &[(1, 1.0), (0, 0.5)][..]),
+        ("minvol", &[(2, 0.5), (3, 1.0)][..]),
+        ("attack_release", &[(4, 0.1), (6, 0.1), (3, 1.0)][..]),
+        ("sustain", &[(5, 0.05), (3, 1.0)][..]),
+        ("channel2", &[(7, 0.125), (3, 1.0)][..]),
+        ("centre67", &[(8, 67.0 / 127.0), (3, 1.0)][..]),
+    ] {
+        let mut p = voice;
+        for &(i, v) in changes {
+            p[i] = v;
+        }
+        add(&format!("voice_{name}"), "ReaVoice", "voice", &format!("state={}", reavoice_state(&p)));
+    }
     c
 }
 
@@ -859,6 +903,7 @@ fn main() {
         std::fs::write(dir.join(format!("tpl_{name}.RPP")), template(&dir, name, secs, false)).unwrap();
     }
     std::fs::write(dir.join("tpl_sc.RPP"), template(&dir, "main", 5, true)).unwrap();
+    std::fs::write(dir.join("tpl_voice.RPP"), voice_template(&dir)).unwrap();
     for (name, notes, raw) in note_grids() {
         std::fs::write(dir.join(format!("tpl_{name}.RPP")), midi_template(&dir, &notes, &raw)).unwrap();
     }
