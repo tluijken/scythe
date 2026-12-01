@@ -238,6 +238,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   | ScyLimit | ReaLimit | ScyControlMIDI | ReaControlMIDI |
   | ScyDelay | ReaDelay | ScyFir | ReaFIR |
   | ScyInsert | ReaInsert | ScyStream | ReaStream |
+  | ScyNINJAM | ReaNINJAM | | |
 
   ScyEQ, ScyVerb, ScySampler and ScyDelay settings stored in projects play through built-in equivalents (the sampler receives the track's MIDI, live input
   and MIDI an earlier effect sends; musical delay lengths follow the tempo map), as do the
@@ -263,9 +264,13 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
 - **Network stock effects**: ScyStream (ReaStream) sends a track's audio (up to 8 channels) and
   MIDI over UDP port 58710 to an address or the local broadcast address in REAPER's datagrams,
   or adds the stream with its identifier (and its MIDI) to the track, so it plays with REAPER on
-  another computer either way. It reads and writes REAPER's state, keeps its sockets on threads
-  of its own (the audio thread only hands samples over lock-free rings), and touches the
-  network only in the live engine and only when the project's settings say so.
+  another computer either way. ScyNINJAM (ReaNINJAM) joins a NINJAM jam server: it logs in with
+  the protocol's password proof, uploads the track an interval at a time as Ogg Vorbis and plays
+  the other users' intervals one interval later on the interval grid with a metronome; it
+  passes audio through until connected and connects only when asked, as REAPER does. Both
+  read and write REAPER's state, keep their sockets and encoders on threads of their own (the
+  audio thread only hands samples over lock-free rings), and touch the network only in the
+  live engine and only when the project's settings or a connect say so.
 - **Built-ins**: The same effects are offered as built-ins in the plugin browser (equalizer, gate,
   compressor, delay, convolution reverb, limiter, multiband compressor) with editable parameters
   (the inspector's parameter rows, `fx.params` and `fx.set_param`), and are saved in REAPER's own

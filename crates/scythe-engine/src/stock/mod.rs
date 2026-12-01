@@ -2,6 +2,7 @@
 //! store. `PLUGINS` maps each one's VST identity to a constructor; an emulation lives in its own
 //! file and only adds a row here.
 
+pub mod ninjam;
 pub(crate) mod params;
 pub mod reacomp;
 pub mod reacontrolmidi;
@@ -9,6 +10,7 @@ pub mod reafir;
 pub mod reagate;
 pub mod reainsert;
 pub mod realimit;
+pub mod reaninjam;
 pub mod reastream;
 pub mod reasynth;
 pub mod reaverbate;
@@ -210,6 +212,15 @@ pub static PLUGINS: &[StockPlugin] = &[
         "5653547273747272656173747265616D",
         "network stream",
         |chunk, cx| boxed(reastream::Stream::new(chunk, cx.sample_rate, cx.hardware.is_some()), "ScyStream")
+    ),
+    stock!(
+        "ReaNINJAM",
+        "ScyNINJAM",
+        "reaninjam.vst.so",
+        1919250026,
+        "56535472656E6A7265616E696E6A616D",
+        "NINJAM client",
+        |chunk, cx| Ok(Box::new(reaninjam::Ninjam::new(chunk, cx.sample_rate, cx.hardware.is_some())))
     ),
 ];
 

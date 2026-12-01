@@ -4284,6 +4284,7 @@ dependencies = [
  "scythe-decode",
  "serde",
  "serde_json",
+ "sha1",
  "socket2",
  "symphonia",
  "thiserror 2.0.21",
