@@ -374,6 +374,8 @@ fn escape_closes_each_window_and_leaves_playback_alone() {
     let mut failed = Vec::new();
     for (name, action, open) in windows {
         let mut t = TestApp::live(&format!("escape_windows/{name}"));
+        // The fixture stops at its 4 s marker; a loaded machine takes that long to get here.
+        t.app().engine.set_marker_actions(false);
         t.app().toggle_play();
         t.until("playback", 5.0, |t| t.app().is_playing());
         action.run(t.app());
