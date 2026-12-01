@@ -104,6 +104,70 @@ On NixOS: `security.pam.loginLimits` with the same entries, or `musnix`. Run `--
 a rehearsal: the CPU figure is the time spent rendering against the time a buffer lasts; above
 roughly 70 % the buffer is too small for the project, and xruns say the audio dropped out.
 
+### Raspberry Pi
+
+A Raspberry Pi 5 (4 or 8 GB) with a class-compliant USB interface runs `scythe-server` on
+Raspberry Pi OS (64-bit, Lite is enough), the image Raspberry Pi Imager writes. Set the
+hostname, user, Wi-Fi and SSH in the Imager's settings before writing the card.
+
+**The programs.** On an x86_64 Linux machine with nix, `scripts/pi/cross-build.sh` builds
+`scythe-server` and the measuring tools for the Pi and packs them, with `measure.sh`, into
+`target/pi/scythe-pi-aarch64.tar.gz`. They need glibc 2.36 or newer (Raspberry Pi OS 12
+"bookworm" and later; the script checks it), ALSA (`libasound2`, always installed) and no
+display server; JACK is loaded only when asked for. `--smoke` also runs them under
+`qemu-aarch64`. Without such a machine, build on the Pi itself from a checkout:
+`scripts/pi/build-on-pi.sh` installs the build packages and Rust and builds the same programs
+into `target/pi/scythe-pi-aarch64/`.
+
+```sh
+scp target/pi/scythe-pi-aarch64.tar.gz band@scythe.local:
+ssh band@scythe.local
+tar xzf scythe-pi-aarch64.tar.gz
+sudo install scythe-pi-aarch64/scythe-server /usr/local/bin/
+```
+
+**Real-time limits.** The Imager's user is in the `audio` group already; add
+`/etc/security/limits.d/95-audio.conf` as above, log in again, and check that `ulimit -r` says
+95. Set the CPU governor to `performance` for the gig (`echo performance | sudo tee
+/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor`, or `cpufrequtils`), so the cores do not
+clock down between blocks. Lite has no sound server, so ALSA has the card to itself; on the
+desktop image turn the card's profile off in PipeWire as described above.
+
+**Finding it on the network.** Raspberry Pi OS runs avahi, so the Pi answers to its hostname
+with `.local`: name it `scythe` (Imager, or `sudo hostnamectl hostname scythe`) and the
+musicians open `http://scythe.local:8770/monitor`. Some Android phones do not resolve `.local`
+names; give those the Pi's address (`hostname -I`).
+
+**Without a router.** The Pi can make its own Wi-Fi network for the phones and tablets
+(NetworkManager, the default since bookworm):
+
+```sh
+sudo nmcli dev wifi hotspot ifname wlan0 ssid scythe password 'change-me-please'
+sudo nmcli connection modify Hotspot connection.autoconnect yes   # come up at every boot
+```
+
+The Pi is then `10.42.0.1` (and `scythe.local`) for every device on that network. Its own Wi-Fi
+is busy with the hotspot, so updates go over Ethernet.
+
+**At boot.** Install the unit as in [Running as a service](#running-as-a-service), with
+`--install-service` and `loginctl enable-linger`. Keep the project and its media on the Pi's
+own disk; an SSD on the PCIe or USB 3 port loads a set faster than the SD card.
+
+**Will the set fit?** Copy the projects with their media to the Pi, and any NAM models and
+impulse responses at the same paths the projects name (`/home/<user>/…`, so the same user name
+on both makes this easy), then:
+
+```sh
+./scythe-pi-aarch64/measure.sh ~/live/set/set.RPP ~/live/other/other.RPP
+```
+
+Per project it prints how many times faster than real time it renders, and the CPU figure,
+overruns and 99th-percentile block time while playing on a silent clock at 128 and 64 frames
+(`--blocks`, `--start`, `--seconds` change that), and lists effects that do not run: a missing
+file, or a plugin Scythe has no built-in version of (ReaTune). The projects are only read;
+what it writes goes to `/tmp/scythe-measure`. For the same table from the desktop, run it from
+a checkout with a release build: `devbox run -- scripts/pi/measure.sh …`.
+
 ## Click and count-in
 
 The metronome's settings are REAPER's and live in the project (right-click the metronome
