@@ -744,7 +744,8 @@ Ctrl+C or SIGTERM (writing unsaved changes to the project's `Backups` folder). F
 `--audio-host`, `--output-device`, `--input-device` (exact name or part of it),
 `--sample-rate`, `--buffer-size`, `--output-channels`, `--null-audio` (open no device),
 `--no-input`, `--control ADDR` (`off` to disable), `--token` (the admin token), `--folder DIR`
-(a folder the web UI may browse for projects; repeatable, home by default), `--access-file FILE`
+(a folder the web UI may browse for projects; repeatable, home by default), `--live DIR` (the
+live projects the setlist page switches between: DIR and its subfolders), `--access-file FILE`
 (where access links are kept), `--config FILE`, `--list-devices`. The same settings can live in `$XDG_CONFIG_HOME/scythe/headless.toml`
 (see `crates/scythe-server/src/config.rs`); flags win.
 
@@ -778,7 +779,7 @@ needed on stage, no Node toolchain to build it):
 |---|---|
 | `/` | the session editor (desktop, tablet): transport with bars and tempo, arrange view with waveforms on items (move, split, delete), markers and regions, a tempo lane (drag a tempo or time signature marker, double-tap to edit or add) and the tempo map, track headers, mixer with meters, sends, effects with their parameters, undo and redo, a file browser to open and save projects, monitor mixes (a wizard like the desktop one: musician, sources, own sources, output, limiter; copy, rename, delete, output, limiter, sources), setlists (make, rename, duplicate, delete, add songs, drag to reorder, import and export text, auto-advance) and access links with QR codes |
 | `/monitor` | "more me" on a musician's phone: pick your monitor mix (remembered per device), a big more-me knob, a fader and mute per source, a click fader, the mix's meter, a full-screen button; nothing else of the session |
-| `/setlist` | the drummer's tablet: now playing and next up in large type, progress with cue ticks, big previous / play-stop / next, the setlist's songs to cue with a tap, the count-in beats and a count-in switch; in landscape it fits the screen without scrolling (only the song list scrolls), and a button puts it full screen |
+| `/setlist` | the drummer's tablet: now playing and next up in large type, progress with cue ticks, big previous / play-stop / next, the setlist's songs to cue with a tap, the count-in beats and a count-in switch, an Edit button opening the same setlist editor as `/` (closing it saves the project), and with a live folder (`--live`) a button with the band's name to open another band's project; in landscape it fits the screen without scrolling (only the song list scrolls), and a button puts it full screen |
 
 The monitor and setlist pages appear once the server offers monitor mixes (`mix.*`) and
 setlists (`setlist.*`); against an older server they say so instead.
@@ -800,7 +801,7 @@ mix): a phone scans its code and is in, without typing anything.
 | Link | Opens | May |
 |---|---|---|
 | musician | `/monitor`, locked to their mix | read and change their own monitor mix (levels, pans, mutes, more me, its volume); see the transport and setlist status; nothing else |
-| stage | `/setlist` | play the setlist: choose, cue, play, stop, next, previous, auto-advance; plain play and stop; no editing |
+| stage | `/setlist` | play the setlist: choose, cue, play, stop, next, previous, auto-advance, count-in; plain play and stop; make and edit setlists (everything `setlist.*` but `marker_actions`) and save them to the project's own file; switch between the live folder's projects |
 
 Scythe checks every command against the link's role on the session's side, so a link cannot do
 more by calling the API itself, and its WebSocket only carries what the role needs (a

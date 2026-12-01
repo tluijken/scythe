@@ -122,6 +122,7 @@ pub fn run(options: Options) -> Result<(), String> {
             token: options.token.clone(),
             access_file: options.access_file.clone(),
             folders: options.folders.clone(),
+            live: options.live.clone(),
         };
         if config.is_public() && config.token.is_none() {
             eprintln!("warning: the control API at {addr} takes commands from anyone on the network; set a token");

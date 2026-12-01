@@ -1,6 +1,6 @@
 //! Who may do what over the control API. The admin token may do everything; a musician's link
-//! only reads and changes that musician's own monitor mix; the stage link plays the setlist
-//! without editing it. Every command from a client passes [`run`] on the session's thread, so
+//! only reads and changes that musician's own monitor mix; the stage link plays and edits
+//! the setlists. Every command from a client passes [`run`] on the session's thread, so
 //! the rules hold for the web UI, scripts and anything else alike.
 
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ pub enum Scope {
     /// One musician's monitor mix ("MON Drummer" for `Drummer`), found by name so the link
     /// keeps working after the project is opened again.
     Musician { musician: String },
-    /// The stage tablet: the setlist and play/stop, without editing.
+    /// The stage tablet: play/stop and the setlists, which it may also edit.
     Stage,
 }
 
@@ -62,7 +62,9 @@ fn denied(scope: &Scope) -> ApiError {
         Scope::Musician { musician } => {
             ApiError::forbidden(format!("this link only reaches the monitor mix of {musician}"))
         }
-        Scope::Stage => ApiError::forbidden("the stage link plays the setlist; editing needs the admin token"),
+        Scope::Stage => {
+            ApiError::forbidden("the stage link reaches the setlists and play/stop; the rest needs the admin token")
+        }
     }
 }
 
@@ -133,30 +135,21 @@ pub fn run(session: &mut Session, scope: &Scope, command: Command) -> Result<Val
         }
         return api::execute(session, command);
     }
-    let allowed = matches!(
-        &command,
+    let allowed = match &command {
         Command::Transport(
             TransportCommand::Play
-                | TransportCommand::Stop
-                | TransportCommand::State
-                | TransportCommand::Health
-                | TransportCommand::Performance { .. }
-        ) | Command::Setlist(
-            SetlistCommand::Songs
-                | SetlistCommand::List
-                | SetlistCommand::Get { .. }
-                | SetlistCommand::Export { .. }
-                | SetlistCommand::Select { .. }
-                | SetlistCommand::Cue { .. }
-                | SetlistCommand::Play { .. }
-                | SetlistCommand::Stop
-                | SetlistCommand::Next
-                | SetlistCommand::Previous
-                | SetlistCommand::AutoAdvance { .. }
-                | SetlistCommand::CountIn { .. }
-                | SetlistCommand::Status
-        )
-    );
+            | TransportCommand::Stop
+            | TransportCommand::State
+            | TransportCommand::Health
+            | TransportCommand::Performance { .. },
+        ) => true,
+        // Whether markers run actions is the session's set-up, not the set's.
+        Command::Setlist(SetlistCommand::MarkerActions { .. }) => false,
+        Command::Setlist(_) => true,
+        // What it edits on stage has to outlast a restart, but only in the project's own file.
+        Command::Project(ProjectCommand::Save { path: None }) => true,
+        _ => false,
+    };
     if !allowed {
         return Err(denied(scope));
     }

@@ -32,7 +32,7 @@ own, each limited to a role:
 |---|---|---|
 | `admin` | all, MCP, `/api/files`, `/api/peaks` | all |
 | `musician` (one musician's mix, found by name) | `mix.list` (their mix alone), `mix.get`, `mix.level`, `mix.pan`, `mix.mute`, `mix.more_me`, `mix.volume`, `mix.click` on their own mix; `transport.state`, `setlist.status`, `access.whoami`; `snapshot` answers `{"revision", "name", "transport", "access"}` | `meters` with only their mix in `mixes` (no tracks, no master), `project_changed` |
-| `stage` | `setlist.songs`, `list`, `get`, `export`, `status`, `select`, `cue`, `play`, `stop`, `next`, `previous`, `auto_advance`, `count_in`; `transport.play`, `transport.stop`, `transport.state`, `transport.health`, `transport.performance`; `access.whoami`; the same short `snapshot` | `transport` (with the count-in), `setlist`, `health`, `project_changed` |
+| `stage` | every `setlist.*` command but `setlist.marker_actions`, editing included; `transport.play`, `transport.stop`, `transport.state`, `transport.health`, `transport.performance`; `project.save` without a `path` (the project's own file); `live.projects`, `live.open`; `access.whoami`; the same short `snapshot` | `transport` (with the count-in), `setlist`, `health`, `project_changed` |
 
 Anything else answers `forbidden` (HTTP 403). The check runs on the session's thread for every
 command, from HTTP, the WebSocket or anything else, so a page cannot widen it. Without an admin
@@ -944,6 +944,17 @@ setlist being played. Songs in `songs` are an index from `setlist.songs`, or the
 | `setlist.marker_actions` | `enabled?` | status; whether crossing a `!` marker runs its actions |
 | `setlist.count_in` | `setlist?`, `enabled?` | the setlist; whether playing its songs counts in first (the project's count-in length, at the song's tempo), for bands whose drummer does not count |
 | `setlist.status` | | `{"setlist", "name", "playing", "current", "next", "elapsed", "remaining", "auto_advance", "marker_actions", "count_in"}`; `current` and `next` are `{"entry", "name", "start", "duration"}`, `elapsed` and `remaining` are set while the current song plays |
+
+### Live projects
+
+`scythe-server --live DIR` (`live` in `headless.toml`) names the folder of the live projects:
+the `.RPP` files in it and in its subfolders one level down (one per band, say), leaving out
+`Backups`. The server answers these itself; the admin and the stage link may use them.
+
+| `cmd` | Arguments | Answer |
+|---|---|---|
+| `live.projects` | | `{"folder", "projects": [{"name", "folder", "path"}], "current"}`: `name` is the file without `.RPP`, `folder` the subfolder it lies in (empty at the top), `current` the path of the project open now; no `projects` without a live folder |
+| `live.open` | `path` (one from `live.projects`) | the project opened; the project open until then is saved first when it has changes and a file, so what was edited on stage stays |
 
 ## The snapshot
 

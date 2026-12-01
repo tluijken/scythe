@@ -121,14 +121,19 @@ fn every_role_stays_inside_its_bounds() {
         let (_, me) = command(addr, &drummer_token, json!({"cmd": "access.whoami"}));
         assert_eq!(me["result"], json!({"role": "musician", "musician": "Drummer"}));
 
-        // The stage: the setlist and play/stop.
-        for allowed in [json!({"cmd": "setlist.status"}), json!({"cmd": "setlist.cue", "entry": 1})] {
+        // The stage: play/stop and the setlists, editing included.
+        for allowed in [
+            json!({"cmd": "setlist.status"}),
+            json!({"cmd": "setlist.cue", "entry": 1}),
+            json!({"cmd": "setlist.import", "text": "Encore\nOpener"}),
+            json!({"cmd": "setlist.rename", "name": "Encores"}),
+            json!({"cmd": "setlist.delete"}),
+        ] {
             let (status, body) = command(addr, &stage_token, allowed.clone());
             assert_eq!(status, 200, "{allowed}: {body}");
         }
         for refused in [
-            json!({"cmd": "setlist.delete"}),
-            json!({"cmd": "setlist.import", "text": "X\nOpener"}),
+            json!({"cmd": "setlist.marker_actions", "enabled": false}),
             json!({"cmd": "mix.list"}),
             json!({"cmd": "track.add"}),
             json!({"cmd": "project.save", "path": "/tmp/stage.RPP"}),
@@ -207,5 +212,65 @@ fn every_role_stays_inside_its_bounds() {
     }
     assert_eq!(client.join().unwrap(), 200);
     drop(server);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn the_stage_switches_between_the_live_projects_and_keeps_its_edits() {
+    let base = std::env::temp_dir().join(format!("scythe-live-test-{}", std::process::id()));
+    let live = base.join("live");
+    let (heritance, condolence) = (live.join("The Heritance/set.RPP"), live.join("Condolence/Realm.RPP"));
+    let outside = base.join("Other.RPP");
+    let mut session = band();
+    for path in [&heritance, &condolence, &outside] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        execute_json(&mut session, json!({"cmd": "project.save", "path": path})).unwrap();
+    }
+    execute_json(&mut session, json!({"cmd": "project.open", "path": heritance})).unwrap();
+    let config = ServerConfig {
+        live: Some(live.clone()),
+        ..ServerConfig::new("127.0.0.1:0".parse().unwrap(), Some(ADMIN.into()))
+    };
+    let (server, mut pump) = ControlServer::start(config, Arc::new(|| {})).expect("server");
+    let addr = server.addr();
+
+    let client = std::thread::spawn(move || {
+        let (_, stage) = command(addr, ADMIN, json!({"cmd": "access.create", "role": "stage"}));
+        let stage = stage["result"]["token"].as_str().unwrap().to_owned();
+        let (_, drummer) =
+            command(addr, ADMIN, json!({"cmd": "access.create", "role": "musician", "musician": "Drummer"}));
+        let drummer = drummer["result"]["token"].as_str().unwrap().to_owned();
+
+        let (status, listed) = command(addr, &stage, json!({"cmd": "live.projects"}));
+        assert_eq!(status, 200, "{listed}");
+        let names: Vec<&str> =
+            listed["result"]["projects"].as_array().unwrap().iter().map(|p| p["folder"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Condolence", "The Heritance"]);
+        assert!(listed["result"]["current"].as_str().unwrap().ends_with("set.RPP"), "{listed}");
+        let realm = listed["result"]["projects"][0]["path"].clone();
+
+        assert_eq!(command(addr, &drummer, json!({"cmd": "live.projects"})).0, 403);
+        let (status, _) = command(addr, &stage, json!({"cmd": "live.open", "path": outside}));
+        assert_eq!(status, 403, "only the live folder's projects");
+
+        let (status, _) = command(addr, &stage, json!({"cmd": "setlist.create", "name": "Encore"}));
+        assert_eq!(status, 200);
+        let (status, opened) = command(addr, &stage, json!({"cmd": "live.open", "path": realm}));
+        assert_eq!(status, 200, "{opened}");
+        assert_eq!(opened["result"]["name"], "Realm");
+        let (_, listed) = command(addr, ADMIN, json!({"cmd": "live.projects"}));
+        assert_eq!(listed["result"]["current"], realm);
+    });
+    while !client.is_finished() {
+        session.poll();
+        pump.wait(&mut session, Duration::from_millis(10));
+    }
+    client.join().unwrap();
+    drop(server);
+
+    execute_json(&mut session, json!({"cmd": "project.open", "path": heritance})).unwrap();
+    let lists = execute_json(&mut session, json!({"cmd": "setlist.list"})).unwrap();
+    let names: Vec<&str> = lists["setlists"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Gig", "Encore"], "the switch saved what the stage made");
     std::fs::remove_dir_all(&base).unwrap();
 }

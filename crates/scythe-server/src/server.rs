@@ -47,12 +47,14 @@ pub struct ServerConfig {
     pub access_file: Option<PathBuf>,
     /// The folders the web UI's file browser offers; the home folder when empty.
     pub folders: Vec<PathBuf>,
+    /// The live projects the stage tablet may switch between (`live.projects`, `live.open`).
+    pub live: Option<PathBuf>,
 }
 
 impl ServerConfig {
     /// Listening on `addr` with `token`, no stored links and the default folders.
     pub fn new(addr: SocketAddr, token: Option<String>) -> Self {
-        Self { addr, token, access_file: None, folders: Vec::new() }
+        Self { addr, token, access_file: None, folders: Vec::new(), live: None }
     }
 
     /// Whether clients on other machines can reach the server.
@@ -86,6 +88,7 @@ struct AppState {
     events: broadcast::Sender<Arc<Published>>,
     access: Arc<Access>,
     folders: Arc<Vec<PathBuf>>,
+    live: Option<Arc<PathBuf>>,
     addr: SocketAddr,
     mcp: McpServer,
     /// Views of `mcp` listing other tools, by the `?tools=` they were asked for.
@@ -129,6 +132,7 @@ impl ControlServer {
             events,
             access,
             folders: Arc::new(folders),
+            live: config.live.map(Arc::new),
             addr,
             mcp,
             mcp_views: Arc::default(),
@@ -326,6 +330,52 @@ fn access_answer(access: &Access, addr: SocketAddr, scope: &Scope, value: Value)
     Ok(answer)
 }
 
+fn is_live(value: &Value) -> bool {
+    value.get("cmd").and_then(Value::as_str).is_some_and(|c| c.starts_with("live."))
+}
+
+async fn run_json(state: &AppState, command: Value) -> Result<Value, ApiError> {
+    run(state, Scope::Admin, api::parse(command)?.command).await
+}
+
+/// `live.*` commands, which the server answers itself because it knows the live folder: the
+/// projects in it, and opening one of them, for the admin and the stage tablet. Opening saves
+/// the project played until then first, so what was changed on stage (its setlists) stays.
+async fn live_command(state: &AppState, scope: &Scope, value: Value) -> Result<Value, ApiError> {
+    if matches!(scope, Scope::Musician { .. }) {
+        return Err(ApiError::forbidden("switching projects is for the stage tablet"));
+    }
+    let projects = match state.live.clone() {
+        Some(root) => tokio::task::spawn_blocking(move || crate::files::live_projects(&root)).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let tabs = run_json(state, json!({"cmd": "project.tabs"})).await?;
+    let active = tabs.as_array().and_then(|t| t.iter().find(|t| t["active"] == true)).cloned().unwrap_or_default();
+    match value.get("cmd").and_then(Value::as_str) {
+        Some("live.projects") => Ok(json!({
+            "folder": state.live.as_deref(),
+            "projects": projects,
+            "current": active.get("path").cloned().unwrap_or_default(),
+        })),
+        Some("live.open") => {
+            let path = value
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::invalid("give the \"path\" of a project from live.projects"))?;
+            let Some(project) = projects.into_iter().find(|p| p.path == path) else {
+                return Err(ApiError::forbidden("that project is not in the live folder"));
+            };
+            if active["dirty"] == true && active["path"].is_string() {
+                run_json(state, json!({"cmd": "project.save"})).await?;
+            }
+            run_json(state, json!({"cmd": "project.open", "path": project.path})).await?;
+            Ok(serde_json::to_value(project).unwrap_or_default())
+        }
+        Some(other) => Err(ApiError::invalid(format!("unknown command \"{other}\""))),
+        None => Err(ApiError::invalid("give a \"cmd\"")),
+    }
+}
+
 /// The session for MCP tools, with the access links the server keeps.
 struct McpBackend {
     local: scythe_mcp::Local,
@@ -350,6 +400,9 @@ async fn command(State(state): State<AppState>, Extension(scope): Extension<Scop
     };
     if is_access(&value) {
         return respond(access_command(&state, &scope, value));
+    }
+    if is_live(&value) {
+        return respond(live_command(&state, &scope, value).await);
     }
     answer(&state, scope, api::parse(value)).await
 }
@@ -619,6 +672,13 @@ async fn serve_socket(socket: WebSocket, state: AppState, scope: Scope) {
                     let id = value.as_object_mut().and_then(|o| o.remove("id")).unwrap_or(Value::Null);
                     if is_access(&value) {
                         let _ = replies.send(ws_reply(&id, access_command(&state, &scope, value)));
+                        continue;
+                    }
+                    if is_live(&value) {
+                        let (state, scope, out) = (state.clone(), scope.clone(), replies.clone());
+                        tokio::spawn(async move {
+                            let _ = out.send(ws_reply(&id, live_command(&state, &scope, value).await));
+                        });
                         continue;
                     }
                     match api::parse(value) {

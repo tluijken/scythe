@@ -85,9 +85,80 @@ pub fn list(roots: &[PathBuf], path: Option<&Path>) -> Result<Listing, ApiError>
     Ok(Listing { roots: root_entries, path: Some(dir.display().to_string()), parent, entries })
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LiveProject {
+    /// The file's name without `.RPP`.
+    pub name: String,
+    /// The subfolder it lies in (a band's), empty at the top.
+    pub folder: String,
+    pub path: String,
+}
+
+fn visible_entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    read.filter_map(Result::ok)
+        .filter(|d| !d.file_name().to_string_lossy().starts_with('.'))
+        .map(|d| d.path())
+        .collect()
+}
+
+/// The projects in the live folder and in its subfolders one level down, for the stage tablet
+/// to switch between. Scythe's `Backups` folders and anything resolving outside are left out.
+pub fn live_projects(root: &Path) -> Vec<LiveProject> {
+    let Ok(root) = scythe_core::paths::canonical(root) else { return Vec::new() };
+    let inside = |p: &Path| scythe_core::paths::canonical(p).ok().is_some_and(|p| p.starts_with(&root));
+    let project = |path: &Path, folder: &str| {
+        (is_project(path) && path.is_file() && inside(path)).then(|| LiveProject {
+            name: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            folder: folder.to_owned(),
+            path: path.display().to_string(),
+        })
+    };
+    let mut out = Vec::new();
+    for path in visible_entries(&root) {
+        if path.is_dir() {
+            let folder = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if folder.eq_ignore_ascii_case("backups") || !inside(&path) {
+                continue;
+            }
+            out.extend(visible_entries(&path).iter().filter_map(|p| project(p, &folder)));
+        } else {
+            out.extend(project(&path, ""));
+        }
+    }
+    let key = |p: &LiveProject| (p.folder.to_lowercase(), p.name.to_lowercase());
+    out.sort_by_key(key);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_projects_are_the_folder_and_one_level_down() {
+        let base = std::env::temp_dir().join(format!("scythe-live-{}", std::process::id()));
+        let root = base.join("live");
+        for dir in ["Condolence", "The Heritance/old", "Backups", ".git"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in [
+            "Condolence/Realm.RPP",
+            "Condolence/notes.txt",
+            "The Heritance/set.rpp",
+            "The Heritance/old/2019.RPP",
+            "Backups/set-2026.RPP",
+            ".git/x.RPP",
+            "Jam.RPP",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let found: Vec<(String, String)> = live_projects(&root).into_iter().map(|p| (p.folder, p.name)).collect();
+        let expected = [("", "Jam"), ("Condolence", "Realm"), ("The Heritance", "set")];
+        assert_eq!(found, expected.map(|(f, n)| (f.to_owned(), n.to_owned())));
+        assert!(live_projects(&base.join("missing")).is_empty());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn listing_stays_inside_the_roots() {

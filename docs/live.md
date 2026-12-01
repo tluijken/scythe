@@ -10,7 +10,8 @@ and keeps going when something goes wrong.
 [control-api.md](control-api.md)). Put the settings in `~/.config/scythe/headless.toml`:
 
 ```toml
-project = "/home/band/live/set.RPP"
+project = "/home/band/live/The Heritance/set.RPP"
+live = "/home/band/live"
 control = "0.0.0.0:8770"
 token = "change-me"
 
@@ -41,6 +42,11 @@ monitor mix, hardware output and metronome menu says where it goes.
 
 Musicians open `http://rack:8770/monitor` on their phone for their own mix, the drummer
 `http://rack:8770/setlist` on a tablet; the desktop app or the web editor (`/`) does the rest.
+
+The drummer can also make and change setlists on the tablet (Edit; closing the editor saves the
+project). With `live` set to a folder holding a subfolder per band (`live/The Heritance/set.RPP`,
+`live/Condolence/live-set.RPP`), the setlist page shows the band's name top left: tap it to open
+another band's project. The project open until then is saved first.
 
 ## Running as a service
 

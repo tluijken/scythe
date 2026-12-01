@@ -65,6 +65,12 @@ fn editor_monitor_and_setlist_pages_drive_the_session() {
         t["playing"] == true
     });
     s.ok(json!({"cmd": "transport.stop"}));
+    b.eval("[...document.querySelectorAll('button.btn')].find(b => b.textContent.trim() === 'Edit').click()");
+    b.wait_for("the setlist editor on the stage page", "!!document.querySelector('.setlists-modal .pool-song')");
+    b.eval("document.querySelector('.setlists-modal .pool-song').click()");
+    s.wait_for("a song added from the stage page", Duration::from_secs(5), json!({"cmd": "setlist.get"}), |l| {
+        l["entries"].as_array().unwrap().len() == 3
+    });
     std::thread::sleep(Duration::from_millis(300));
     b.eval("1");
     assert!(b.errors.is_empty(), "the pages logged errors: {:#?}", b.errors);

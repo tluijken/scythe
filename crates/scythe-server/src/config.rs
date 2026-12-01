@@ -5,6 +5,7 @@
 //! control = "0.0.0.0:8770"
 //! token = "change-me"
 //! folders = ["/home/band/live"]
+//! live = "/home/band/live"
 //! access_file = "/home/band/.config/scythe/access.json"
 //! no_input = false
 //!
@@ -35,6 +36,8 @@ pub struct Config {
     /// Folders the web UI's file browser offers (the home folder when none are given).
     #[serde(default)]
     pub folders: Vec<PathBuf>,
+    /// The live projects the stage tablet may switch between: this folder and its subfolders.
+    pub live: Option<PathBuf>,
     /// Where access links are kept (`$XDG_CONFIG_HOME/scythe/access.json` by default).
     pub access_file: Option<PathBuf>,
     #[serde(default)]
@@ -67,6 +70,7 @@ pub struct Options {
     pub control: Option<SocketAddr>,
     pub token: Option<String>,
     pub folders: Vec<PathBuf>,
+    pub live: Option<PathBuf>,
     pub access_file: Option<PathBuf>,
     pub devices: DeviceRequest,
     pub null_audio: bool,
@@ -96,6 +100,7 @@ usage: scythe-server [project.RPP] [options]
   --control ADDR         control API address (default 127.0.0.1:8770), `off` to disable
   --token TOKEN          the admin token clients need (also SCYTHE_CONTROL_TOKEN)
   --folder DIR           a folder the web UI may browse for projects (repeatable; default: home)
+  --live DIR             the live projects the stage tablet switches between (DIR and its subfolders)
   --access-file FILE     where access links are kept (default $XDG_CONFIG_HOME/scythe/access.json)
   --audio-host NAME      audio host (ALSA, JACK, ...)
   --output-device NAME   output device, exact or part of its name
@@ -116,11 +121,12 @@ usage: scythe-server [project.RPP] [options]
 ";
 
 /// Flags followed by a value.
-pub const VALUED: [&str; 13] = [
+pub const VALUED: [&str; 14] = [
     "--config",
     "--control",
     "--token",
     "--folder",
+    "--live",
     "--access-file",
     "--audio-host",
     "--output-device",
@@ -239,6 +245,7 @@ pub fn options(args: &[String]) -> Result<Options, String> {
     let folders: Vec<PathBuf> =
         flags.iter().filter(|(n, _)| n == "--folder").filter_map(|(_, v)| v.clone().map(PathBuf::from)).collect();
     let folders = if folders.is_empty() { config.folders } else { folders };
+    let live = value("--live").map(PathBuf::from).or(config.live);
     let access_file =
         value("--access-file").map(PathBuf::from).or(config.access_file).or_else(crate::access::default_file);
     let flags = audio_flags(args)?;
@@ -260,6 +267,7 @@ pub fn options(args: &[String]) -> Result<Options, String> {
         control,
         token,
         folders,
+        live,
         access_file,
         devices,
         null_audio: flag("--null-audio").is_some() || audio.null,

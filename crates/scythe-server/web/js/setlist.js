@@ -4,9 +4,64 @@
 import { html, useCallback, useEffect, useRef, useState } from "../vendor/preact-htm.js";
 import { countInLabel, detector, normalizeSetlists, normalizeStatus, setlistCommands, songProgress } from "./domains.js";
 import { formatClock } from "./format.js";
+import { SetlistManager } from "./setlist-editor.js";
 import { Unavailable } from "./monitor.js";
 import { useStoreValue } from "./store.js";
-import { FullscreenButton, Icon, Logo, OfflineVeil, StatusPill, Switch } from "./ui.js";
+import { FullscreenButton, Icon, Logo, Modal, OfflineVeil, StatusPill, Switch } from "./ui.js";
+
+// The projects of the server's live folder (`--live`), one per band, and the one open.
+function useLiveProjects(store, status) {
+  const [live, setLive] = useState({ projects: [], current: null });
+  const load = useCallback(
+    () => store.run({ cmd: "live.projects" }, { quiet: true }).then((r) => setLive({ projects: r.projects || [], current: r.current }), () => {}),
+    [store],
+  );
+  useEffect(() => {
+    if (status === "open") load();
+  }, [status]);
+  useEffect(() => {
+    let timer = null;
+    const off = store.client.on("event:project_changed", () => {
+      clearTimeout(timer);
+      timer = setTimeout(load, 300);
+    });
+    return () => {
+      clearTimeout(timer);
+      off();
+    };
+  }, [load]);
+  return { ...live, load };
+}
+
+function projectLabel(p) {
+  return p.folder || p.name;
+}
+
+function ProjectPicker({ store, projects, current, playing, onClose, onOpened }) {
+  const [busy, setBusy] = useState(null);
+  const open = (p) => {
+    if (p.path === current) return onClose();
+    if (playing && !confirm(`Stop and open ${projectLabel(p)}?`)) return;
+    setBusy(p.path);
+    store.run({ cmd: "live.open", path: p.path }).then(
+      () => {
+        store.notify(`${projectLabel(p)} is open`);
+        onOpened();
+      },
+      () => setBusy(null),
+    );
+  };
+  const twice = new Set(projects.map((p) => p.folder).filter((f, i, all) => f && all.indexOf(f) !== i));
+  return html`<${Modal} title="Project" cls="live-modal" onClose=${onClose}>
+    <p class="dim small">The current project is saved before another one opens.</p>
+    <div class="live-projects">
+      ${projects.map((p) => html`<button class=${`live-project ${p.path === current ? "current" : ""}`} disabled=${!!busy} onClick=${() => open(p)}>
+        <span class="grow">${projectLabel(p)}${twice.has(p.folder) && html`<span class="dim"> / ${p.name}</span>`}</span>
+        ${busy === p.path ? html`<span class="dim small">Opening…</span>` : p.path === current && html`<span class="dim small">open</span>`}
+      </button>`)}
+    </div>
+  </${Modal}>`;
+}
 
 function useSetlists(client, status) {
   const [data, setData] = useState(null);
@@ -58,6 +113,11 @@ export function SetlistPage({ client, store }) {
   const status = useStoreValue(store, "status");
   const transport = useStoreValue(store, "transport");
   const { data, state, setState, supported, load } = useSetlists(client, status);
+  const [editing, setEditing] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const edited = useRef(false);
+  const live = useLiveProjects(store, status);
+  const openProject = live.projects.find((p) => p.path === live.current);
   const listRef = useRef(null);
   const active = data ? data.lists.find((l) => l.index === (state?.setlist ?? data.active)) || data.lists[0] : null;
   const current = state?.current ?? null;
@@ -86,6 +146,8 @@ export function SetlistPage({ client, store }) {
   return html`<div class="setlist-page">
     <header class="setlist-head">
       <${Logo} size=${40} />
+      ${live.projects.length > 0 && html`<button class="btn big live-switch" onClick=${() => setPicking(true)} title="Open another band's project">
+        <span class="ellipsis">${openProject ? projectLabel(openProject) : "Project"}</span><${Icon} name="down" size=${18} /></button>`}
       ${data.lists.length > 1
         ? html`<select class="setlist-switch" value=${active?.index} onChange=${(e) => run(setlistCommands.use(parseInt(e.target.value, 10)), { setlist: parseInt(e.target.value, 10), current: 0 })}>
             ${data.lists.map((l) => html`<option value=${l.index}>${l.name}</option>`)}
@@ -96,6 +158,7 @@ export function SetlistPage({ client, store }) {
         <${Switch} on=${!!autoAdvance} title="Cue the next song when one ends" onChange=${(on) => run(setlistCommands.autoAdvance(on), { autoAdvance: on })} /></label>
       <label class="auto-advance"><span>Count-in</span>
         <${Switch} on=${!!countIn} title="Count each song in with the metronome" onChange=${(on) => run(setlistCommands.countIn(on), { countIn: on })} /></label>
+      <button class="btn big" onClick=${() => setEditing(true)}><${Icon} name="list" size=${18} />Edit</button>
       <${StatusPill} status=${status} />
       <${FullscreenButton} />
     </header>
@@ -130,9 +193,24 @@ export function SetlistPage({ client, store }) {
             <span class="song-len mono">${formatClock(s.duration)}</span>
           </button>`,
         )}
-        ${active && active.songs.length === 0 && html`<p class="dim">This setlist is empty. Setlists are made from the session's markers in Scythe.</p>`}
+        ${active && active.songs.length === 0 && html`<p class="dim">This setlist is empty: tap Edit to add songs.</p>`}
+        ${!active && html`<p class="dim">No setlists yet: tap Edit to make one.</p>`}
       </section>
     </main>
+    ${editing && html`<${SetlistManager} store=${store} stage=${true} onChange=${() => (edited.current = true)} onClose=${() => {
+      setEditing(false);
+      if (edited.current) {
+        edited.current = false;
+        store.fire({ cmd: "project.save" });
+      }
+      load();
+    }} />`}
+    ${picking && html`<${ProjectPicker} store=${store} projects=${live.projects} current=${live.current} playing=${playing}
+      onClose=${() => setPicking(false)} onOpened=${() => {
+        setPicking(false);
+        live.load();
+        load();
+      }} />`}
     <${OfflineVeil} status=${status} />
   </div>`;
 }

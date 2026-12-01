@@ -81,7 +81,7 @@ function Entry({ entry, index, count, onMove, onRemove }) {
   </div>`;
 }
 
-export function SetlistManager({ store, onClose }) {
+export function SetlistManager({ store, onClose, onChange, stage = false }) {
   const { data, setData, load } = useSetlistData(store);
   const [chosen, setChosen] = useState(null);
   const [text, setText] = useState(null);
@@ -92,6 +92,7 @@ export function SetlistManager({ store, onClose }) {
   const run = (command, message) =>
     store.run(command).then((answer) => {
       if (message) store.notify(message);
+      onChange?.();
       load();
       return answer;
     });
@@ -113,7 +114,7 @@ export function SetlistManager({ store, onClose }) {
       <span class="grow"></span>
       <label class="switch-row"><${Switch} on=${!!data.list.auto_advance} title="Cue the next song when one ends"
         onChange=${(enabled) => quiet({ cmd: "setlist.auto_advance", enabled })} /><span>Auto-advance</span></label>
-      <a class="btn" href="/setlist" target="_blank" rel="noreferrer"><${Icon} name="list" size=${16} />Stage page</a>
+      ${!stage && html`<a class="btn" href="/setlist" target="_blank" rel="noreferrer"><${Icon} name="list" size=${16} />Stage page</a>`}
     </div>
     <div class="setlist-editor">
       <div class="setlist-lists">

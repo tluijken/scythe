@@ -794,7 +794,7 @@ mod scopes {
     }
 
     #[test]
-    fn the_stage_plays_the_setlist_without_editing_it() {
+    fn the_stage_plays_and_edits_the_setlists_and_nothing_else() {
         let mut s = band();
         for allowed in [
             json!({"cmd": "setlist.list"}),
@@ -815,17 +815,17 @@ mod scopes {
             json!({"cmd": "transport.play"}),
             json!({"cmd": "transport.stop"}),
             json!({"cmd": "transport.state"}),
+            json!({"cmd": "setlist.create", "name": "New"}),
+            json!({"cmd": "setlist.rename", "name": "Renamed"}),
+            json!({"cmd": "setlist.duplicate"}),
+            json!({"cmd": "setlist.set", "songs": [0, 1]}),
+            json!({"cmd": "setlist.move", "from": 0, "to": 1}),
+            json!({"cmd": "setlist.import", "text": "Set\nOpener"}),
+            json!({"cmd": "setlist.delete"}),
         ] {
             run(&mut s, &Scope::Stage, allowed.clone()).unwrap_or_else(|e| panic!("{allowed}: {e}"));
         }
         for refused in [
-            json!({"cmd": "setlist.create", "name": "New"}),
-            json!({"cmd": "setlist.rename", "name": "Renamed"}),
-            json!({"cmd": "setlist.duplicate"}),
-            json!({"cmd": "setlist.delete"}),
-            json!({"cmd": "setlist.set", "songs": [0]}),
-            json!({"cmd": "setlist.move", "from": 0, "to": 1}),
-            json!({"cmd": "setlist.import", "text": "Set\nOpener"}),
             json!({"cmd": "setlist.marker_actions", "enabled": false}),
             json!({"cmd": "transport.record"}),
             json!({"cmd": "transport.seek", "position": 3.0}),
@@ -834,6 +834,8 @@ mod scopes {
             json!({"cmd": "marker.add"}),
             json!({"cmd": "project.undo"}),
             json!({"cmd": "project.new"}),
+            json!({"cmd": "project.save", "path": "/tmp/stage.RPP"}),
+            json!({"cmd": "project.open", "path": "/tmp/stage.RPP"}),
             json!({"cmd": "item.peaks", "item": 1, "width": 10}),
             json!({"cmd": "transport.count_in", "playback": true}),
             json!({"cmd": "transport.metronome", "enabled": true}),
@@ -852,6 +854,26 @@ mod scopes {
         let snap = run(&mut s, &Scope::Stage, json!({"cmd": "snapshot"})).unwrap();
         assert_eq!(snap["access"]["role"], "stage");
         assert!(snap.get("tracks").is_none());
+    }
+
+    #[test]
+    fn the_stage_saves_its_setlists_to_the_projects_own_file() {
+        let dir = std::env::temp_dir().join(format!("scythe-stage-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("set.RPP");
+        let mut s = band();
+        ok(&mut s, json!({"cmd": "project.save", "path": path}));
+        run(&mut s, &Scope::Stage, json!({"cmd": "setlist.create", "name": "Encore", "songs": [2]})).unwrap();
+        run(&mut s, &Scope::Stage, json!({"cmd": "project.save"})).unwrap();
+        ok(&mut s, json!({"cmd": "project.open", "path": path}));
+        let names: Vec<Value> = ok(&mut s, json!({"cmd": "setlist.list"}))["setlists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("Gig"), json!("Encore")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

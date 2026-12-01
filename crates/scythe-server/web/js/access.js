@@ -107,8 +107,8 @@ export function AccessDialog({ store, snap, onClose, focus = null }) {
   return html`<${Modal} title="Access links" wide=${true} onClose=${onClose}>
     ${data && !data.admin_token && html`<p class="note warn">This Scythe runs without an admin token, so anyone on the network has full control
       anyway. Start it with <code>--token</code> for the links to mean something.</p>`}
-    <p class="dim small">Scan a code with a phone or tablet. A musician's link reaches only their own monitor mix; the stage link plays the
-      setlist without editing it. Scythe checks every command, whatever the page does.</p>
+    <p class="dim small">Scan a code with a phone or tablet. A musician's link reaches only their own monitor mix; the stage link plays and
+      edits the setlists. Scythe checks every command, whatever the page does.</p>
     <div class="link-create">
       <select value=${musician} onChange=${(e) => setMusician(e.target.value)} disabled=${!mixes.length}>
         ${mixes.length ? mixes.map((m) => html`<option value=${m.musician}>${m.musician}</option>`) : html`<option>No monitor mixes yet</option>`}

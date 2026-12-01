@@ -184,7 +184,7 @@ fn a_musician_link_is_refused_admin_commands() {
     assert_eq!(status, 200, "{body}");
     let (status, _) = s.send(&stage, json!({"cmd": "transport.stop"}));
     assert_eq!(status, 200);
-    for refused in [json!({"cmd": "mix.list"}), json!({"cmd": "track.add"}), json!({"cmd": "setlist.delete"})] {
+    for refused in [json!({"cmd": "mix.list"}), json!({"cmd": "track.add"}), json!({"cmd": "setlist.marker_actions"})] {
         assert_eq!(s.send(&stage, refused.clone()).0, 403, "{refused}");
     }
     let (status, _) = s.send("not-a-token", json!({"cmd": "transport.state"}));
