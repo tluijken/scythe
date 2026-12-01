@@ -491,16 +491,43 @@ pub struct ReaperVstState {
     pub words: [u32; 2],
 }
 
+/// The header block at the start of a `<VST` chunk's lines and how many lines it takes: REAPER
+/// writes it in lines of 128 characters like the data, so a plugin with many pins needs more
+/// than one.
+fn header_of(lines: &[String]) -> Option<(Vec<u8>, usize)> {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mut header = Vec::new();
+    for (n, line) in lines.iter().enumerate() {
+        header.extend(b64.decode(line.trim()).ok()?);
+        if let Some((_, size_at)) = header_layout(&header) {
+            header.truncate(size_at + 12);
+            return Some((header, n + 1));
+        }
+        if line.trim().len() < 128 {
+            return None;
+        }
+    }
+    None
+}
+
+/// `header` as REAPER writes it: base64 in lines of 128 characters.
+fn header_lines(header: &[u8]) -> Vec<String> {
+    use base64::Engine as _;
+    let text = base64::engine::general_purpose::STANDARD.encode(header);
+    text.as_bytes().chunks(128).map(|c| String::from_utf8_lossy(c).into_owned()).collect()
+}
+
 impl ReaperVstState {
     /// The lines of `original` with the plugin chunk replaced by `chunk`: the header keeps
     /// everything but the size, the program line stays as it was.
     pub fn reencode(original: &[String], chunk: &[u8]) -> Option<Vec<String>> {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
-        let mut header = b64.decode(original.first()?.trim()).ok()?;
+        let (mut header, _) = header_of(original)?;
         let (_, size_at) = header_layout(&header)?;
         header.get_mut(size_at..size_at + 4)?.copy_from_slice(&(chunk.len() as u32).to_le_bytes());
-        let mut lines = vec![b64.encode(&header)];
+        let mut lines = header_lines(&header);
         lines.extend(b64.encode(chunk).as_bytes().chunks(128).map(|c| String::from_utf8_lossy(c).into_owned()));
         lines.push(original.last()?.trim().to_owned());
         Some(lines)
@@ -508,9 +535,7 @@ impl ReaperVstState {
 
     /// The lines of `original` with the header's pin maps replaced by `inputs` and `outputs`.
     pub fn with_pins(original: &[String], inputs: &[u64], outputs: &[u64]) -> Option<Vec<String>> {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let header = b64.decode(original.first()?.trim()).ok()?;
+        let (header, taken) = header_of(original)?;
         let (_, size_at) = header_layout(&header)?;
         let mut new = header.get(..8)?.to_vec();
         for masks in [inputs, outputs] {
@@ -518,34 +543,33 @@ impl ReaperVstState {
             new.extend(masks.iter().flat_map(|m| m.to_le_bytes()));
         }
         new.extend(header.get(size_at..)?);
-        let mut lines = original.to_vec();
-        lines[0] = b64.encode(&new);
+        let mut lines = header_lines(&new);
+        lines.extend_from_slice(&original[taken..]);
         Some(lines)
     }
 
     /// The lines of `original` with the header's two flag words replaced by `words`.
     pub fn with_words(original: &[String], words: [u32; 2]) -> Option<Vec<String>> {
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD;
-        let mut header = b64.decode(original.first()?.trim()).ok()?;
+        let (mut header, taken) = header_of(original)?;
         let (_, size_at) = header_layout(&header)?;
         header[size_at + 4..size_at + 8].copy_from_slice(&words[0].to_le_bytes());
         header[size_at + 8..size_at + 12].copy_from_slice(&words[1].to_le_bytes());
-        let mut lines = original.to_vec();
-        lines[0] = b64.encode(&header);
+        let mut lines = header_lines(&header);
+        lines.extend_from_slice(&original[taken..]);
         Some(lines)
     }
 
-    /// Decodes the base64 lines of a `<VST` chunk. The header block is the first line; the
-    /// plugin data runs until a line that ends a base64 group; the last line is the program.
+    /// Decodes the base64 lines of a `<VST` chunk: the header block (one line, or more for
+    /// many pins), the plugin data, and the program on the last line.
     pub fn decode(lines: &[String]) -> Option<Self> {
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
-        let header = b64.decode(lines.first()?.trim()).ok()?;
+        let first = b64.decode(lines.first()?.trim()).ok()?;
         // 0xfeed5eef marks a plugin with extra (sidechain) pins; the layout is the same.
-        if header.len() < 8 || !matches!(u32::from_le_bytes(header[4..8].try_into().ok()?), 0xfeed_5eee | 0xfeed_5eef) {
+        if first.len() < 8 || !matches!(u32::from_le_bytes(first[4..8].try_into().ok()?), 0xfeed_5eee | 0xfeed_5eef) {
             return None;
         }
+        let (header, taken) = header_of(lines)?;
         let unique_id = u32::from_le_bytes(header[0..4].try_into().ok()?);
         let word = |at: usize| header.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
         let mask = |at: usize| header.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes);
@@ -558,7 +582,7 @@ impl ReaperVstState {
         let inputs = (0..n_in).filter_map(|i| mask(12 + i * 8)).collect();
         let outputs = (0..n_out).filter_map(|i| mask(after_in + 4 + i * 8)).collect();
 
-        let rest = &lines[1..];
+        let rest = &lines[taken..];
         let (data_lines, program_line) = match rest.split_last() {
             Some((last, body)) => (body, Some(last)),
             None => (rest, None),
@@ -637,6 +661,30 @@ impl Drop for Vst2Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ReaSurroundPan on an 8-channel track, as REAPER 7.73 saves it: two inputs and eight
+    /// outputs make a header of 108 bytes, written over two lines.
+    #[test]
+    fn a_header_over_two_lines_is_read_and_kept() {
+        let lines: Vec<String> = [
+            "MnJzcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAgAAAABAAAAAAAAAAIAAAAAAAAABAAAAAAAAAAIAAAAAAAAABAAAAAAAAAAIAAAAAAAAABAAAAAAAAAAIAAAAAAAAAA",
+            "pAIAAAEAAAAAABAA",
+            "BAAAAAAAAAAGAAAA",
+            "AAAQAAAA",
+        ]
+        .map(String::from)
+        .to_vec();
+        let state = ReaperVstState::decode(&lines).unwrap();
+        assert_eq!(state.inputs, [1, 2]);
+        assert_eq!(state.outputs, (0..8).map(|c| 1u64 << c).collect::<Vec<_>>());
+        assert_eq!(state.words, [1, 0x0010_0000]);
+        assert_eq!(&state.chunk[..8], &[4, 0, 0, 0, 0, 0, 0, 0]);
+        let chunk = [4, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0];
+        let again = ReaperVstState::decode(&ReaperVstState::reencode(&lines, &chunk).unwrap()).unwrap();
+        assert_eq!((again.outputs, again.chunk), (state.outputs, chunk.to_vec()));
+        let words = ReaperVstState::with_words(&lines, [1, 0x0010_0000]).unwrap();
+        assert_eq!(words, lines);
+    }
 
     #[test]
     fn struct_layout_matches_the_abi() {
