@@ -462,6 +462,34 @@ fn reatune_state(words: &[(usize, u32)]) -> String {
     )
 }
 
+/// One of ReaPitch's shifters: semitones, cents, full-range shift, octaves, volume and pan as
+/// shown.
+type PitchShifter = (f32, f32, f32, f32, f32, f32);
+
+/// ReaPitch's state: the mono flag, pitch mode, wet, dry and shifters.
+fn reapitch_state(mono: u32, mode: u32, wet: f32, dry: f32, shifters: &[PitchShifter]) -> String {
+    let mut b: Vec<u8> = [mono, mode, shifters.len() as u32, 44, 2, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+    b.extend(wet.to_le_bytes());
+    b.extend(dry.to_le_bytes());
+    for &(semis, cents, full, oct, vol, pan) in shifters {
+        let raw = [
+            0.0,
+            1.0,
+            0.5 + full / 48.0,
+            0.5 + cents / 400.0,
+            0.5 + semis / 36.0,
+            0.5 + oct / 4.0,
+            0.5,
+            0.5,
+            0.5,
+            vol,
+            0.5 + pan / 2.0,
+        ];
+        b.extend(raw.iter().flat_map(|v: &f32| v.to_le_bytes()));
+    }
+    state_with_header("Y3Blcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAIAAAABAAAAAAAAAAIAAAAAAAAATAAAAAEAAAAAABAA", &b)
+}
+
 /// ReaVerb's state: wet and dry gains, then modules as (tag, floats).
 fn reaverb_state(wet: f32, dry: f32, modules: &[(&str, &[f32])]) -> String {
     let mut b: Vec<u8> =
@@ -743,6 +771,39 @@ fn cases() -> Vec<String> {
         ("correct_cmajor", &[(4, 1), (18, 0x0002_0000), (5, 0b0101_1010_1101)][..]),
     ] {
         add(&format!("tune_{name}"), "ReaTune", "pitched", &format!("state={}", reatune_state(words)));
+    }
+    // ReaPitch: no shift, then the simple windowed mode (REAPER's own) for each shift
+    // parameter, sub-modes, two shifters with volume and pan, mono and wet/dry; élastique and
+    // SoundTouch stand-ins last.
+    let windowed = 0x0002_0000;
+    let one = |semis: f32| vec![(semis, 0.0, 0.0, 0.0, 1.0, 0.0)];
+    for (name, mono, mode, wet, dry, shifters) in [
+        ("none", 0, u32::MAX, 1.0, 0.0, one(0.0)),
+        ("windowed_none", 0, windowed, 1.0, 0.0, one(0.0)),
+        ("windowed_up3", 0, windowed, 1.0, 0.0, one(3.0)),
+        ("windowed_down5", 0, windowed, 1.0, 0.0, one(-5.0)),
+        ("windowed_cents", 0, windowed, 1.0, 0.0, vec![(0.0, 37.0, 0.0, 0.0, 1.0, 0.0)]),
+        ("windowed_full", 0, windowed, 1.0, 0.0, vec![(0.0, 0.0, 7.3, 0.0, 1.0, 0.0)]),
+        ("windowed_octave", 0, windowed, 1.0, 0.0, vec![(0.0, 0.0, 0.0, 1.0, 1.0, 0.0)]),
+        ("windowed_sub1", 0, windowed + 1, 1.0, 0.0, one(3.0)),
+        ("windowed_sub5", 0, windowed + 5, 1.0, 0.0, one(-7.0)),
+        ("windowed_sub13", 0, windowed + 13, 1.0, 0.0, one(5.0)),
+        ("windowed_sub26", 0, windowed + 26, 1.0, 0.0, one(2.0)),
+        (
+            "windowed_two",
+            0,
+            windowed,
+            1.0,
+            0.0,
+            vec![(4.0, 0.0, 0.0, 0.0, 0.5, -0.5), (-12.0, 0.0, 0.0, 0.0, 1.0, 0.3)],
+        ),
+        ("windowed_mono", 1, windowed, 1.0, 0.0, one(3.0)),
+        ("windowed_mix", 0, windowed, 0.6, 0.7, one(3.0)),
+        ("elastique_up3", 0, u32::MAX, 1.0, 0.0, one(3.0)),
+        ("soundtouch_up3", 0, 0, 1.0, 0.0, one(3.0)),
+    ] {
+        let spec = format!("state={}", reapitch_state(mono, mode, wet, dry, &shifters));
+        add(&format!("pitch_{name}"), "ReaPitch", "pitched", &spec);
     }
     c
 }

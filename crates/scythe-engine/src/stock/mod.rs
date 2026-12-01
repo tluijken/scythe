@@ -13,6 +13,7 @@ pub mod reagate;
 pub mod reainsert;
 pub mod realimit;
 pub mod reaninjam;
+pub mod reapitch;
 pub mod reastream;
 pub mod reasynth;
 pub mod reatune;
@@ -242,6 +243,15 @@ pub static PLUGINS: &[StockPlugin] = &[
         "5653547265746E72656174756E650000",
         "tuner",
         |chunk, cx| boxed(reatune::Tune::from_reatune(chunk, cx.sample_rate), "ScyTune")
+    ),
+    stock!(
+        "ReaPitch",
+        "ScyPitch",
+        "reapitch.vst.so",
+        1919250531,
+        "56535472657063726561706974636800",
+        "pitch shifter",
+        |chunk, cx| boxed(reapitch::Pitch::from_reapitch(chunk, cx.sample_rate), "ScyPitch")
     ),
 ];
 

@@ -239,7 +239,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   | ScyDelay | ReaDelay | ScyFir | ReaFIR |
   | ScyInsert | ReaInsert | ScyStream | ReaStream |
   | ScyNINJAM | ReaNINJAM | ScyCast | ReaCast |
-  | ScyTune | ReaTune | | |
+  | ScyTune | ReaTune | ScyPitch | ReaPitch |
 
   ScyEQ, ScyVerb, ScySampler and ScyDelay settings stored in projects play through built-in equivalents (the sampler receives the track's MIDI, live input
   and MIDI an earlier effect sends; musical delay lengths follow the tempo map), as do the
@@ -277,7 +277,9 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
 - **Pitch stock effects**: ScyTune detects the pitch of its input (note, cents and frequency for a tuner, read
   from the effect) and, with ReaTune's automatic correction on, pulls it to the nearest note of
   its scale over its window grid and attack as REAPER does; REAPER's simple windowed shifter is
-  reproduced, its others are stood in for by Scythe's own.
+  reproduced, its others are stood in for by Scythe's own. ScyPitch (ReaPitch) runs any number
+  of shifters with their shift, volume and pan, mono or stereo, with wet and dry: REAPER's simple
+  windowed mode as REAPER runs it, élastique and the other modes through Scythe's grain shifter.
 - **Built-ins**: The same effects are offered as built-ins in the plugin browser (equalizer, gate,
   compressor, delay, convolution reverb, limiter, multiband compressor) with editable parameters
   (the inspector's parameter rows, `fx.params` and `fx.set_param`), and are saved in REAPER's own

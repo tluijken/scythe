@@ -310,8 +310,7 @@ measured.
   not decoded. ReaInsert's ping-detected delay takes effect when the chain is next rebuilt (an
   edit or reload), and the ping is a -6 dB click detected above -20 dB. Not emulated (Scythe
   hosts REAPER's own Linux binaries when they are on the VST path, otherwise the slots pass
-  audio through): ReaPitch (its default algorithm is the project's, élastique),
-  ReaVocode, ReaVoice, ReaSynDr (its snare's noise differs between REAPER's own renders, so it
+  audio through): ReaVocode, ReaVoice, ReaSynDr (its snare's noise differs between REAPER's own renders, so it
   cannot null) and ReaSurround/ReaSurroundPan.
 - Network stock plugins (ScyStream, ScyNINJAM, ScyCast) only use the network in the live
   engine: in offline renders a sender passes its input through and a receiver adds nothing,
@@ -326,6 +325,12 @@ measured.
   ScyNINJAM encode with `lame` and `oggenc` (as renders do), so their streams are not REAPER's
   bytes; ScyCast speaks SHOUTcast 1 only, as ReaCast does, and has no window for its text
   fields yet.
+- ReaPitch: its simple windowed mode is REAPER's own algorithm and nulls for upward shifts
+  (within 1e-7) and 50 ms windows shifting down (within 2e-4); longer windows shifting down part
+  from REAPER after a while. élastique (its default, licensed and closed), SoundTouch, Rubber
+  Band and REAPER's other modes run through Scythe's grain shifter with the same parameters, so
+  they cannot null (an unshifted élastique shifter passes the audio as REAPER does), and the
+  formant parameters (an élastique feature) are kept but not applied.
 - ReaTune: with correction off (every ReaTune in the corpus) audio passes untouched, as in
   REAPER. Corrections follow REAPER's pitch curve (window grid, attack, scale, reference) but
   only its simple windowed shifter is REAPER's own: élastique (its default), SoundTouch, Rubber

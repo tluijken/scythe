@@ -206,9 +206,10 @@ impl Taps {
 /// at `1 - ratio` frames per frame; each fades in linearly over the first `fade` frames of
 /// delay and out over the last `fade` before `window`, where the hop is `window - fade`, so
 /// neighbouring taps crossfade to one. Unshifted it is a pure delay of half a window. Measured
-/// from REAPER 7.73 click and sine renders (`examples/stock_ref.rs`, within 1e-7): a tap stands
-/// at half a window of delay when playback starts, taps read with linear interpolation, and a
-/// tap less than a frame from the input reads a hop further back.
+/// from REAPER 7.73 click and sine renders (`examples/stock_ref.rs`): a tap stands at half a
+/// window of delay when playback starts and taps read with linear interpolation. Upward shifts
+/// null within 1e-7; downward ones within 2e-4 for 50 ms windows, and longer windows part from
+/// REAPER after a while in a way not understood.
 pub(crate) struct Windowed {
     line: DelayLine,
     window: f64,
@@ -241,7 +242,9 @@ impl Windowed {
 
     pub fn run(&mut self, input: &[f32], ratio: f64, out: &mut [f32]) {
         self.line.push(input);
-        // Taps are a hop apart and a window is at most two hops long.
+        // Taps are a hop apart and a window is at most two hops long. Shifting up, a tap
+        // less than a frame from the input reads a hop further back.
+        let up = ratio > 1.0;
         let mut taps = [(0.0, 0.0); 3];
         for (j, tap) in taps.iter_mut().enumerate() {
             let d = (self.phase + j as f64) * self.hop;
@@ -255,7 +258,7 @@ impl Windowed {
             } else {
                 1.0
             };
-            *tap = (w, if d < 1.0 { d + self.hop } else { d });
+            *tap = (w, if d < 1.0 && up { d + self.hop } else { d });
         }
         for (c, o) in out.iter_mut().enumerate() {
             *o = taps.iter().filter(|t| t.0 > 0.0).map(|&(w, at)| w * self.line.read(c, at)).sum::<f64>() as f32;
