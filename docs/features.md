@@ -237,7 +237,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   | ScyGate | ReaGate | ScySampler | ReaSamplOmatic5000 |
   | ScyLimit | ReaLimit | ScyControlMIDI | ReaControlMIDI |
   | ScyDelay | ReaDelay | ScyFir | ReaFIR |
-  | ScyInsert | ReaInsert | | |
+  | ScyInsert | ReaInsert | ScyStream | ReaStream |
 
   ScyEQ, ScyVerb, ScySampler and ScyDelay settings stored in projects play through built-in equivalents (the sampler receives the track's MIDI, live input
   and MIDI an earlier effect sends; musical delay lengths follow the tempo map), as do the
@@ -260,6 +260,12 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   silent in offline renders as in REAPER without a device). Settings an emulation does not cover
   (ScyFir's dynamics modes, other ScyVerb modules) run in REAPER's own binary when it is on the
   VST path.
+- **Network stock effects**: ScyStream (ReaStream) sends a track's audio (up to 8 channels) and
+  MIDI over UDP port 58710 to an address or the local broadcast address in REAPER's datagrams,
+  or adds the stream with its identifier (and its MIDI) to the track, so it plays with REAPER on
+  another computer either way. It reads and writes REAPER's state, keeps its sockets on threads
+  of its own (the audio thread only hands samples over lock-free rings), and touches the
+  network only in the live engine and only when the project's settings say so.
 - **Built-ins**: The same effects are offered as built-ins in the plugin browser (equalizer, gate,
   compressor, delay, convolution reverb, limiter, multiband compressor) with editable parameters
   (the inspector's parameter rows, `fx.params` and `fx.set_param`), and are saved in REAPER's own

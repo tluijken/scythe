@@ -9,6 +9,7 @@ pub mod reafir;
 pub mod reagate;
 pub mod reainsert;
 pub mod realimit;
+pub mod reastream;
 pub mod reasynth;
 pub mod reaverbate;
 pub mod reaxcomp;
@@ -200,6 +201,15 @@ pub static PLUGINS: &[StockPlugin] = &[
         "56535472656F69726561696E73657274",
         "hardware insert",
         |chunk, cx| boxed(reainsert::Insert::new(chunk, cx.hardware.cloned(), cx.sample_rate), "ScyInsert")
+    ),
+    stock!(
+        "ReaStream",
+        "ScyStream",
+        "reastream.vst.so",
+        1920169074,
+        "5653547273747272656173747265616D",
+        "network stream",
+        |chunk, cx| boxed(reastream::Stream::new(chunk, cx.sample_rate, cx.hardware.is_some()), "ScyStream")
     ),
 ];
 

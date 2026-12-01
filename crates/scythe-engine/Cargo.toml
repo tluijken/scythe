@@ -17,6 +17,7 @@ scythe-core.workspace = true
 thiserror.workspace = true
 arc-swap.workspace = true
 rtrb.workspace = true
+socket2.workspace = true
 libloading.workspace = true
 rayon.workspace = true
 serde.workspace = true
