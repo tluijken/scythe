@@ -805,6 +805,41 @@ mod tests {
         assert!(matches!(tx.link, Link::Off));
     }
 
+    /// A render's receiver adds what arrives while it renders to its own input; on a port
+    /// the system picked, so nothing else on the machine can take the datagrams.
+    #[test]
+    fn a_rendering_receiver_adds_what_arrives() {
+        let port = UdpSocket::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let mut rx = Stream::render_on_port(&state(false, 2, "render-rx", ""), 48000, port).unwrap();
+        let socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let mut buf = Vec::new();
+        let (mut same, mut added) = (0, 0);
+        for _ in 0..40 {
+            audio_packets(
+                "render-rx",
+                2,
+                48000,
+                256,
+                |_, _| 0.125,
+                &mut buf,
+                |d| {
+                    let _ = socket.send_to(d, ("127.0.0.1", port));
+                },
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            let (mut l, mut r) = (vec![0.25f32; 256], vec![-0.25f32; 256]);
+            rx.process(&mut l, &mut r, &context());
+            for (a, b) in l.iter().zip(&r) {
+                match (*a, *b) {
+                    (0.25, -0.25) => same += 1,
+                    (0.375, -0.125) => added += 1,
+                    other => panic!("{other:?} is neither the input nor the input plus the stream"),
+                }
+            }
+        }
+        assert!(added > 2048, "{added} frames of the stream added, {same} unchanged");
+    }
+
     /// A switched-off receiver in the live engine leaves its port free; switching it on binds it.
     #[test]
     fn a_disabled_receiver_binds_no_socket() {
