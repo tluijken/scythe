@@ -315,9 +315,8 @@ measured.
   Scythe's row rule (REAPER then uses another), centre and side percentages both under 100 % are
   within 3e-2, and parameter changes take effect at once where REAPER glides into them over the
   next few hundred frames. ReaSurround's diffuse, bias and angle are kept but not applied.
-  ReaVocode's gain per band is a fit to REAPER's renders (a polynomial in the band's filter
-  coefficient, within 1e-6 of every measured band), so it nulls within 1e-5 (-100 dB, 144 bands)
-  rather than bit-exactly. With many bands at low sample rates the top bands' filters blow up
+  ReaVocode's band centres above 600 Hz use a base measured to 1e-9 (27.44617215) rather than
+  a known closed form. With many bands at low sample rates the top bands' filters blow up
   (NaN), as they do in REAPER; how REAPER moves between settings changed during playback was
   not measured.
 - Network stock plugins (ScyStream, ScyNINJAM, ScyCast) in project renders: Scythe renders

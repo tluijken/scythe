@@ -4,12 +4,13 @@
 //! - the detector (modulator) arrives on inputs 1/2, the carrier on 3/4; with Stereo each is
 //!   the mean of its pair, without it only the left channel; Invert swaps the two roles;
 //! - band k of K (4 + 28 × the raw band count, truncated; REAPER shows it rounded) is centred at
-//!   `150 + 1680 x` Hz below `x = k / K = 1/4` and at `600 × 27.4461^(x - 1/4)` Hz above, in Hz
-//!   at any sample rate, and is two cascaded Chamberlin state-variable band-passes with
-//!   `F = 2π f / rate` and damping 0.4, the same filters for the detector and the carrier;
+//!   `150 + 1680 x` Hz below `x = k / K = 1/4` and at `600 × 27.44617215^(x - 1/4)` Hz above
+//!   (that base measured to 1e-9), in Hz at any sample rate, and is two cascaded Chamberlin
+//!   state-variable band-passes with `F = 2π f / rate` and damping 0.4, the same filters for the
+//!   detector and the carrier;
 //! - each band's envelope is the rectified detector band through a one-pole smoother of
-//!   `100 + 160 x` frames (whatever the rate) and a per-band gain that falls with `F` (fitted:
-//!   4/9 at 0); it scales that band of the carrier, and the bands are summed;
+//!   `100 + 160 x` frames (whatever the rate) times `1 / (e^(f / rate) / 0.4 - 1)²` (4/9 at
+//!   0 Hz); it scales that band of the carrier, and the bands are summed;
 //! - the sum is the same on both outputs; Dry adds the detector's pair and ModDry the
 //!   carrier's (after Invert), per channel. Nothing is delayed.
 //!
@@ -63,16 +64,15 @@ struct Band {
 impl Band {
     fn new(k: usize, count: usize, sample_rate: f64) -> Self {
         let x = k as f64 / count as f64;
-        let hz = if x < 0.25 { 150.0 + 1680.0 * x } else { 600.0 * 27.4461f64.powf(x - 0.25) };
-        let f = std::f64::consts::TAU * hz / sample_rate;
-        Self { f, keep: 1.0 - 1.0 / (100.0 + 160.0 * x), gain: band_gain(f), ..Self::default() }
+        let hz = if x < 0.25 { 150.0 + 1680.0 * x } else { 600.0 * 27.446_172_15f64.powf(x - 0.25) };
+        let s = (hz / sample_rate).exp() / DAMPING - 1.0;
+        Self {
+            f: std::f64::consts::TAU * hz / sample_rate,
+            keep: 1.0 - 1.0 / (100.0 + 160.0 * x),
+            gain: 1.0 / (s * s),
+            ..Self::default()
+        }
     }
-}
-
-/// How much a band's envelope is scaled by, fitted to REAPER's renders (to 1e-6) for `F` up
-/// to 1.23.
-fn band_gain(f: f64) -> f64 {
-    1.0 / (2.25 + f * (1.193_629_66 + f * (0.253_439_38 + f * (0.029_838_05 + f * 0.002_994_65))))
 }
 
 pub struct Vocoder {
