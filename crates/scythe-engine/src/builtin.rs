@@ -19,6 +19,15 @@ pub enum Builtin {
     MidiControl,
     FftEq,
     HardwareInsert,
+    DrumSynth,
+    VoiceMultiplier,
+    PitchShifter,
+    Tuner,
+    SurroundPanner,
+    ClassicSurroundPanner,
+    NetworkStream,
+    Ninjam,
+    Shoutcast,
     /// Scythe's own dynamic EQ; REAPER keeps it as an unknown CLAP plugin.
     ScytheEq,
 }
@@ -33,10 +42,89 @@ const CONTROL_MIDI_DEFAULT: &str = "/////wAAAAAAAAAAAAAAAAkAAAAMAAAAAQAAAP8/AAAA
 const FIR_DEFAULT: &str = "nBIAAAAAtMIAAMBBABAAAAAAgD8AAAAAAgAAAAIAAADXOb9DAAAAAKUrSEUAAAAAAAAAAAAAAACtVQM8AACAP7OiBDgAAAA+AAAAAAAAAAACAAACAACAPw==";
 const INSERT_DEFAULT: &str = "7u7dDRgAAAACAAAAAwAAAAIAAAADAAAA/////wAAEAAAAAAAAAAAAAAAAAAAAPA/AAAAAAAA8D8=";
 const LIMIT_DEFAULT: &str = "AwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAAACAAAAAAAAAAAAAD+fduMQw8Y/";
+/// What REAPER 7.73 writes for a stock plugin added with `TrackFX_AddByName` to a stereo track:
+/// the slot title, the first line of the state block (its pin maps differ per plugin) and the
+/// plugin's chunk.
+struct Fresh {
+    display: &'static str,
+    header: &'static str,
+    chunk: &'static str,
+}
+
+/// The program line REAPER writes for these plugins.
+const FRESH_PROGRAM: &str = "AAAQAAAA";
+
+const DRUM_SYNTH_FRESH: Fresh = Fresh {
+    display: "VSTi: ReaSynDr (Cockos) (4 out)",
+    header: "ZHNlcu9e7f4AAAAABAAAAAEAAAAAAAAAAgAAAAAAAAAEAAAAAAAAAAgAAAAAAAAADAAAAAAAAAAAABAA",
+    chunk: "776t3g3wrd4AAAAA",
+};
+const SURROUND_PAN_FRESH: Fresh = Fresh {
+    display: "VST: ReaSurroundPan (Cockos)",
+    header: "MnJzcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAIAAAABAAAAAAAAAAIAAAAAAAAATwEAAAEAAAAAABAA",
+    chunk: concat!(
+        "BAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAIAAAAAAAAAAADwPwAAAAAAAPA/AgAAAAIAAAAAAAAAAADwPwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJAAAAY2hhbm5lbCAx8PDw/wAAAAAAAPA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAACAAAAAkAAABjaGFubmVsIDIgIP//AAAAAAAA8D8AAAAAAADwvwAAAAAAAPA/AAAAAAAAAAAAAAAAAADwPwAAAAAKAAAAbGVmdCBmcm9udAAA",
+        "AAAAAPA/AAAAAAAA8D8AAAAAAADwPwAAAAAAAAAAAAAAAAAA8D8AAAAACwAAAHJpZ2h0IGZyb250AAAAAAAACMA=",
+    ),
+};
+const SURROUND_FRESH: Fresh = Fresh {
+    display: "VST: ReaSurround (Cockos)",
+    header: "ZHJzcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAIAAAABAAAAAAAAAAIAAAAAAAAAXwEAAAEAAAAAABAA",
+    chunk: concat!(
+        "BAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAABgAAAAcAAAAAAAEAAAAAAAAA8D+4HoXrUbjePwAAAAAAAPA/AAAAAAAA8D8AAAAAAADwPwIAAAACAAAAAAAAAAAA",
+        "8D8AAAAAAAAAAAAAAAAAANC/AAAAAAAA0D8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJAAAAY2hhbm5lbCAxAAAAAAAA8D8AAAAAAAAA",
+        "AAAAAAAAANA/AAAAAAAA0D8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAJAAAAY2hhbm5lbCAyAAAAAAAA8D8AAAAAAADwvwAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAADwPwAAAAAEAAAAbGVmdAAAAAAAAPA/AAAAAAAA8D8AAAAAAAAAAAAAAAAAAAAAAAAAAAAA8D8AAAAABQAAAHJpZ2h0",
+    ),
+};
+const STREAM_FRESH: Fresh = Fresh {
+    display: "VST: ReaStream (Cockos) (8ch)",
+    header: concat!(
+        "cnRzcu5e7f4IAAAAAQAAAAAAAAACAAAAAAAAAAQAAAAAAAAACAAAAAAAAAAQAAAAAAAAACAAAAAAAAAAQAAAAAAAAACAAAAAAAAAAAgAAAABAAAAAAAAAAIA",
+        "AAAAAAAABAAAAAAAAAAIAAAAAAAAABAAAAAAAAAAIAAAAAAAAABAAAAAAAAAAIAAAAAAAAAArAAAAAEAAAAAABAA",
+    ),
+    chunk: concat!(
+        "AAAAAAIAAAABAAAAZGVmYXVsdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+    ),
+};
+const NINJAM_FRESH: Fresh = Fresh {
+    display: "VST: ReaNINJAM (Cockos)",
+    header: "am5lcu9e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAIAAAABAAAAAAAAAAIAAAAAAAAACAAAAAAAAAAAABAA",
+    chunk: "776t3g3wrd4=",
+};
+/// ReaCast's chunk comes from `reacast::Settings`: REAPER leaves its unused string bytes as
+/// whatever memory held.
+const CAST_FRESH: Fresh = Fresh {
+    display: "VST: ReaCast (Cockos)",
+    header: "Y2Flcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAAAAAAcBgAAAQAAAAAAEAA=",
+    chunk: "",
+};
+const TUNE_FRESH: Fresh = Fresh {
+    display: "VST: ReaTune (Cockos)",
+    header: "bnRlcu5e7f4EAAAAAQAAAAAAAAACAAAAAAAAAAQAAAAAAAAACAAAAAAAAAACAAAAAQAAAAAAAAACAAAAAAAAAGgAAAABAAAAAAAQAA==",
+    chunk: concat!(
+        "AAAAAAAAAAAeAAAAuAEAAAAAAAD/DwAA+gAAADIAAAAyAAAAAAAAAAAAAAAAAAAAAACAQgAAQEEAAAAAAAAgQgEAAAABAAAAAAALAAEAAAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAAAAA=",
+    ),
+};
+const PITCH_FRESH: Fresh = Fresh {
+    display: "VST: ReaPitch (Cockos)",
+    header: "Y3Blcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAIAAAABAAAAAAAAAAIAAAAAAAAATAAAAAEAAAAAABAA",
+    chunk: "AAAAAP////8BAAAALAAAAAIAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAD8AAAA/AAAAPwAAAD8AAAA/AAAAPwAAAD8AAIA/AAAAPw==",
+};
+const VOICE_FRESH: Fresh = Fresh {
+    display: "VST: ReaVoice (Cockos)",
+    header: "Y3Zlcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAIAAAABAAAAAAAAAAIAAAAAAAAAMAAAAAEAAAAAABAA",
+    chunk: "AAAAAP////8JAAAAAACAPwAAAAAXt9E4AAAAAArXozsAAAAAzczMPAAAAADI4/E+",
+};
+
 const XCOMP_DEFAULT: &str = "OAAAAAQAAAAAAAAAAABpQAAAAAAAAPA/AAAAAAAA8D8AAAAAAAAAQAAAAAAAAAAADwAAAJYAAAAFAAAAEQAAAAAAAAAAQI9AAAAAAAAA8D8AAAAAAADwPwAAAAAAAABAAAAAAAAAAAAPAAAAlgAAAAUAAAARAAAAAAAAAACIs0AAAAAAAADwPwAAAAAAAPA/AAAAAAAAAEAAAAAAAAAAAA8AAACWAAAABQAAABEAAAAAAAAAAHDXQAAAAAAAAPA/AAAAAAAA8D8AAAAAAAAAQAAAAAAAAAAADwAAAJYAAAAFAAAAEQAAAAEAAAABAAAAAAAAAAAA8D8AAAAAAAAAAAAAAAAAAAAAAgAAAA==";
 
 impl Builtin {
-    pub const ALL: [Builtin; 13] = [
+    pub const ALL: [Builtin; 22] = [
         Self::Eq,
         Self::Gate,
         Self::Compressor,
@@ -45,10 +133,19 @@ impl Builtin {
         Self::Limiter,
         Self::Multiband,
         Self::Verbate,
+        Self::PitchShifter,
+        Self::Tuner,
         Self::Synth,
+        Self::DrumSynth,
+        Self::VoiceMultiplier,
         Self::MidiControl,
         Self::FftEq,
+        Self::SurroundPanner,
+        Self::ClassicSurroundPanner,
         Self::HardwareInsert,
+        Self::NetworkStream,
+        Self::Ninjam,
+        Self::Shoutcast,
         Self::ScytheEq,
     ];
 
@@ -66,8 +163,37 @@ impl Builtin {
             Self::MidiControl => "MIDI control",
             Self::FftEq => "FFT EQ",
             Self::HardwareInsert => "Hardware insert",
+            Self::DrumSynth => "Drum synth",
+            Self::VoiceMultiplier => "Voice multiplier",
+            Self::PitchShifter => "Pitch shifter",
+            Self::Tuner => "Tuner",
+            Self::SurroundPanner => "Surround panner",
+            Self::ClassicSurroundPanner => "Classic surround panner",
+            Self::NetworkStream => "Network audio stream",
+            Self::Ninjam => "NINJAM client",
+            Self::Shoutcast => "SHOUTcast stream",
             Self::ScytheEq => "ScyEQ-Pro",
         }
+    }
+
+    /// Whether it plays MIDI notes, for listing it with the instruments.
+    pub fn is_instrument(self) -> bool {
+        matches!(self, Self::Synth | Self::DrumSynth | Self::VoiceMultiplier)
+    }
+
+    fn fresh(self) -> Option<&'static Fresh> {
+        Some(match self {
+            Self::DrumSynth => &DRUM_SYNTH_FRESH,
+            Self::VoiceMultiplier => &VOICE_FRESH,
+            Self::PitchShifter => &PITCH_FRESH,
+            Self::Tuner => &TUNE_FRESH,
+            Self::SurroundPanner => &SURROUND_PAN_FRESH,
+            Self::ClassicSurroundPanner => &SURROUND_FRESH,
+            Self::NetworkStream => &STREAM_FRESH,
+            Self::Ninjam => &NINJAM_FRESH,
+            Self::Shoutcast => &CAST_FRESH,
+            _ => return None,
+        })
     }
 
     /// The stock plugin REAPER knows the equivalent effect as; `None` for Scythe's own.
@@ -85,6 +211,15 @@ impl Builtin {
             Self::MidiControl => "ReaControlMIDI",
             Self::FftEq => "ReaFir (FFT EQ+Dynamics Processor)",
             Self::HardwareInsert => "ReaInsert",
+            Self::DrumSynth => "ReaSynDr",
+            Self::VoiceMultiplier => "ReaVoice",
+            Self::PitchShifter => "ReaPitch",
+            Self::Tuner => "ReaTune",
+            Self::SurroundPanner => "ReaSurroundPan",
+            Self::ClassicSurroundPanner => "ReaSurround",
+            Self::NetworkStream => "ReaStream",
+            Self::Ninjam => "ReaNINJAM",
+            Self::Shoutcast => "ReaCast",
             Self::ScytheEq => return None,
         };
         crate::stock::by_name(name)
@@ -107,6 +242,32 @@ impl Builtin {
             Self::MidiControl => b64.decode(CONTROL_MIDI_DEFAULT).unwrap(),
             Self::FftEq => b64.decode(FIR_DEFAULT).unwrap(),
             Self::HardwareInsert => b64.decode(INSERT_DEFAULT).unwrap(),
+            Self::Shoutcast => {
+                let mut chunk = Vec::new();
+                crate::stock::reacast::Settings {
+                    gain: 1.0,
+                    host: String::new(),
+                    password: String::new(),
+                    description: String::new(),
+                    genre: String::new(),
+                    url: String::new(),
+                    title: String::new(),
+                    sample_rate: 44100,
+                    channels: 2,
+                    bitrate: 128,
+                    broadcast: false,
+                }
+                .write(&mut chunk);
+                chunk
+            }
+            Self::DrumSynth
+            | Self::VoiceMultiplier
+            | Self::PitchShifter
+            | Self::Tuner
+            | Self::SurroundPanner
+            | Self::ClassicSurroundPanner
+            | Self::NetworkStream
+            | Self::Ninjam => b64.decode(self.fresh().unwrap().chunk).unwrap(),
             Self::ScytheEq => crate::scythe_eq::params::encode(
                 &crate::scythe_eq::params::defaults(),
                 &[],
@@ -123,6 +284,11 @@ impl Builtin {
     /// An FX slot holding `state` in REAPER's VST chunk layout.
     pub fn slot_with(self, state: &[u8]) -> FxSlot {
         let Some(stock) = self.stock() else { return crate::scythe_eq::slot(Some(state)) };
+        if let Some(fresh) = self.fresh() {
+            let lines = [fresh.header.to_owned(), FRESH_PROGRAM.to_owned()];
+            let lines = crate::vst2::ReaperVstState::reencode(&lines, state).expect("a valid REAPER header");
+            return stock_slot_titled(stock, fresh.display, lines);
+        }
         if matches!(self, Self::Gate | Self::Compressor) {
             stock_slot_with(stock, sidechain_vst_lines(stock.vst_id, state))
         } else {
@@ -151,7 +317,11 @@ pub fn stock_state(slot: &FxSlot) -> Option<Vec<u8>> {
 }
 
 fn stock_slot_with(stock: &crate::stock::StockPlugin, lines: Vec<String>) -> FxSlot {
-    let display = stock.display();
+    stock_slot_titled(stock, &stock.display(), lines)
+}
+
+fn stock_slot_titled(stock: &crate::stock::StockPlugin, display: &str, lines: Vec<String>) -> FxSlot {
+    let display = display.to_owned();
     let id = format!("{}<{}>", stock.vst_id, stock.guid);
     let mut chunk = Chunk::new("VST", &[&display, stock.file, "0", "", &id, ""]);
     for line in lines {
@@ -320,16 +490,107 @@ mod tests {
         assert_eq!((state.inputs.len(), state.words[0]), (4, 0));
     }
 
+    fn lines(slot: &FxSlot) -> Vec<String> {
+        let plugin = slot.plugin().unwrap();
+        plugin.children.iter().filter_map(|n| if let Node::Line(l) = n { Some(l.clone()) } else { None }).collect()
+    }
+
+    /// A fresh slot holds what REAPER 7.73 writes when the plugin is added to a stereo track:
+    /// its title, header (pin maps and flags) and chunk.
+    #[test]
+    fn fresh_stock_slots_match_reapers() {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        for b in Builtin::ALL {
+            let Some(fresh) = b.fresh() else { continue };
+            let slot = b.slot();
+            let reaper: Vec<String> = [fresh.header, fresh.chunk, FRESH_PROGRAM].map(str::to_owned).to_vec();
+            let ours = crate::vst2::ReaperVstState::decode(&lines(&slot)).unwrap();
+            let mut want = crate::vst2::ReaperVstState::decode(&reaper).unwrap();
+            if b == Builtin::Shoutcast {
+                assert_eq!(want.chunk, b"", "the stale bytes are not kept");
+                want.chunk = ours.chunk.clone();
+            }
+            assert_eq!(ours, want, "{}", b.label());
+            assert_eq!(slot.name, fresh.display);
+            let plugin = slot.plugin().unwrap();
+            assert_eq!(plugin.args().first().map(String::as_str), Some(fresh.display));
+            assert_eq!(crate::stock::find(&slot.name).map(|p| p.name), b.stock().map(|p| p.name));
+            let header = b64.decode(fresh.header).unwrap();
+            let ours: Vec<u8> = lines(&slot).iter().flat_map(|l| b64.decode(l).unwrap()).take(header.len()).collect();
+            assert_eq!(ours, header, "{}", b.label());
+        }
+    }
+
+    /// REAPER leaves ReaCast's unused string bytes as they were in memory; the settings and the
+    /// words after the strings are what it writes.
+    #[test]
+    fn a_fresh_shoutcast_stream_is_reapers_without_the_stale_bytes() {
+        let state = Builtin::Shoutcast.default_state();
+        assert_eq!(state.len(), crate::stock::reacast::STATE_LEN);
+        assert_eq!(&state[..8], &1.0f64.to_le_bytes());
+        assert!(state[8..1544].iter().all(|&b| b == 0));
+        let tail = [0, 0, 0, 0, 0x44, 0xac, 0, 0, 2, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(&state[1544..], &tail);
+    }
+
+    /// The network plugins come in neither sending nor connecting: ScyStream receives (as
+    /// REAPER's fresh ReaStream does), ScyNINJAM waits for a login, ScyCast does not broadcast.
+    #[test]
+    fn fresh_network_plugins_stay_quiet() {
+        use crate::stock::{reacast, reaninjam, reastream};
+        let stream = reastream::Settings::parse(&Builtin::NetworkStream.default_state()).unwrap();
+        assert!(!stream.send);
+        assert_eq!((stream.channels, stream.identifier.as_str()), (2, "default"));
+        assert!(!reacast::Settings::parse(&Builtin::Shoutcast.default_state()).unwrap().broadcast);
+        let ninjam = reaninjam::Ninjam::new(&Builtin::Ninjam.default_state(), 48000, true);
+        assert_eq!(ninjam.status(), crate::stock::ninjam::Status::Closed);
+        assert!(ninjam.login().is_none());
+    }
+
+    #[test]
+    fn instruments_are_the_ones_that_play_notes() {
+        let mut fx = FxRegistry::new(48000);
+        let slots: Vec<FxSlot> = Builtin::ALL.iter().map(|b| b.slot()).collect();
+        let track = scythe_core::TrackId::new();
+        let chain = fx.chain(Some(track), &slots);
+        for (b, inst) in Builtin::ALL.iter().zip(&chain) {
+            assert_eq!(inst.with(|e| e.is_instrument()), Some(b.is_instrument()), "{}", b.label());
+        }
+    }
+
+    /// Every built-in survives a save and reload byte for byte, and an edit to a fresh stock
+    /// slot keeps REAPER's header.
+    #[test]
+    fn builtins_round_trip() {
+        let mut project = scythe_core::Project::default();
+        let track = project.add_track("t");
+        project.track_mut(track).unwrap().fx = Builtin::ALL.iter().map(|b| b.slot()).collect();
+        let reloaded = scythe_core::rpp::project_from_rpp(&scythe_core::rpp::project_to_rpp(&project)).unwrap();
+        assert_eq!(reloaded.tracks[0].fx, project.tracks[0].fx);
+
+        let at = Builtin::ALL.iter().position(|b| *b == Builtin::PitchShifter).unwrap();
+        let mut fx = FxRegistry::new(48000);
+        let chain = fx.chain(Some(track), &project.tracks[0].fx);
+        let (id, value) = chain[at].with(|e| e.params().into_iter().map(|p| (p.id, p.max)).next()).flatten().unwrap();
+        chain[at].with(|e| e.set_param(id, value));
+        fx.store_states(&mut project);
+        let slot = &project.tracks[0].fx[at];
+        let state = crate::vst2::ReaperVstState::decode(&lines(slot)).unwrap();
+        let fresh = crate::vst2::ReaperVstState::decode(&lines(&Builtin::PitchShifter.slot())).unwrap();
+        assert_ne!(state.chunk, fresh.chunk, "the edit is stored");
+        assert_eq!((state.inputs, state.outputs, state.words), (fresh.inputs, fresh.outputs, fresh.words));
+    }
+
     #[test]
     fn every_builtin_loads_natively() {
         let mut fx = FxRegistry::new(48000);
         let slots: Vec<FxSlot> = Builtin::ALL.iter().map(|b| b.slot()).collect();
         let track = scythe_core::TrackId::new();
         let chain = fx.chain(Some(track), &slots);
-        assert_eq!(chain.len(), Builtin::ALL.len());
         for (i, slot) in slots.iter().enumerate() {
             let status = fx.status(Some(track), slot, i).unwrap();
             assert!(matches!(status, crate::fx::FxStatus::Native(_)), "{}: {status:?}", slot.name);
         }
+        assert_eq!(chain.len(), Builtin::ALL.len());
     }
 }

@@ -149,6 +149,55 @@ fn effects_are_added_bypassed_and_removed() {
     assert_eq!(unknown.unwrap_err().kind, ErrorKind::NotFound);
 }
 
+/// Every stock emulation is in the catalog and runs once added, by catalog id or by its
+/// Scythe or REAPER name, holding the state REAPER writes for a fresh instance; a saved
+/// project keeps it as REAPER's plugin.
+#[test]
+fn every_stock_emulation_can_be_added() {
+    use scythe_engine::builtin::{Builtin, stock_state};
+    let mut s = session();
+    let t = add_track(&mut s, "All");
+    let catalog = ok(&mut s, json!({"cmd": "fx.catalog", "query": "built in"}));
+    let ids: Vec<&str> = catalog["plugins"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    for (id, own) in [
+        ("builtin:pitch-shifter", "ScyPitch"),
+        ("builtin:tuner", "ScyTune"),
+        ("builtin:drum-synth", "ScySynDr"),
+        ("builtin:voice-multiplier", "ScyVoice"),
+        ("builtin:surround-panner", "ScySurroundPan"),
+        ("builtin:classic-surround-panner", "ScySurround"),
+        ("builtin:network-audio-stream", "ScyStream"),
+        ("builtin:ninjam-client", "ScyNINJAM"),
+        ("builtin:shoutcast-stream", "ScyCast"),
+    ] {
+        assert!(ids.contains(&id), "{id} is not in the catalog");
+        let chain = ok(&mut s, json!({"cmd": "fx.add", "track": t, "plugin": id}));
+        let last = chain.as_array().unwrap().last().unwrap().clone();
+        assert_eq!((last["name"].as_str(), &last["running"]), (Some(own), &json!(true)), "{id}: {last}");
+        let by_name = ok(&mut s, json!({"cmd": "fx.add", "track": t, "plugin": own}));
+        assert_eq!(by_name.as_array().unwrap().last().unwrap()["name"], own);
+    }
+    let instruments: Vec<&str> = catalog["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["instrument"] == true)
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(instruments, ["Synth", "Drum synth", "Voice multiplier"]);
+    ok(&mut s, json!({"cmd": "fx.add", "track": t, "plugin": "ReaTune"}));
+
+    let fx = &s.project.tracks[0].fx;
+    let tuner = fx.iter().find(|f| f.name == "VST: ReaTune (Cockos)").unwrap();
+    assert_eq!(stock_state(tuner), Some(Builtin::Tuner.default_state()));
+    let rpp = scythe_core::rpp::project_to_rpp(&s.project);
+    for title in ["VSTi: ReaSynDr (Cockos) (4 out)", "VST: ReaNINJAM (Cockos)", "VST: ReaStream (Cockos) (8ch)"] {
+        assert!(rpp.contains(&format!("<VST \"{title}\"")), "{title} is not saved as REAPER's plugin");
+    }
+    let reloaded = scythe_core::rpp::project_from_rpp(&rpp).unwrap();
+    assert_eq!(&reloaded.tracks[0].fx, fx);
+}
+
 #[test]
 fn chains_take_wet_parallel_and_containers() {
     let mut s = session();
@@ -1955,7 +2004,10 @@ fn the_catalog_answers_while_plugins_are_scanned() {
     assert!(catalog.wait(Duration::from_secs(20)));
     let done = ok(&mut s, json!({"cmd": "fx.catalog", "query": "slow"}));
     assert_eq!(done["scanning"], false);
-    assert_eq!(done["plugins"], json!([{"id": "clap:test.slow", "name": "Slow Plugin", "format": "CLAP"}]));
+    assert_eq!(
+        done["plugins"],
+        json!([{"id": "clap:test.slow", "name": "Slow Plugin", "format": "CLAP", "instrument": false}])
+    );
     assert_eq!(done["failed"], json!([]));
     std::fs::remove_dir_all(dir).ok();
 }

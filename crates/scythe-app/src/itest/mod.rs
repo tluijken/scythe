@@ -353,6 +353,32 @@ impl TestApp {
         self.frames(2);
     }
 
+    /// Scrolls with the wheel over `at` until the widget labelled `label` is in the window.
+    #[track_caller]
+    pub fn scroll_to(&mut self, at: egui::Pos2, label: &str) {
+        let wanted = label.to_owned();
+        self.until(label, 10.0, move |t| {
+            let Some(rect) = t.h.query_by_label(&wanted).map(|n| n.rect()) else { return false };
+            let step = if rect.top() < 80.0 {
+                120.0
+            } else if rect.bottom() > SIZE.y - 40.0 {
+                -120.0
+            } else {
+                return true;
+            };
+            t.h.event(egui::Event::PointerMoved(at));
+            t.h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, step),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            false
+        });
+        self.frames(3);
+    }
+
     pub fn double_click_at(&mut self, pos: egui::Pos2) {
         self.h.event(egui::Event::PointerMoved(pos));
         self.frames(1);

@@ -662,7 +662,7 @@ fn fx_tab(app: &mut ScytheApp, ui: &mut Ui, painter: &egui::Painter, inner: Rect
             painter.text(
                 r.right_center() - vec2(12.0, 0.0),
                 Align2::RIGHT_CENTER,
-                "built in",
+                if builtin.is_instrument() { "built-in instrument" } else { "built in" },
                 theme::regular(11.0),
                 TEXT_DIM,
             );

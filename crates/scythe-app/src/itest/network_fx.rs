@@ -1,5 +1,6 @@
 //! The editors of ScyStream, ScyCast, ScyNINJAM and ScyTune: typed settings and switches land
-//! in REAPER's state and undo, and a NINJAM login reaches the effect.
+//! in REAPER's state and undo, and a NINJAM login reaches the effect. The plugin browser adds
+//! every stock emulation.
 
 use egui::accesskit::Role;
 use egui::{Key, Modifiers};
@@ -115,4 +116,31 @@ fn network_and_tuner_editors_change_their_effects() {
     assert_eq!(s.scale, 0xfff & !(1 << 3));
     t.key_mod(Modifiers::COMMAND, Key::Z);
     assert_eq!(reatune::TuneSettings::parse(&state(&t, tune)).scale, 0xfff);
+}
+
+/// The plugin browser offers every stock emulation, adds it in the state REAPER gives a fresh
+/// instance, and the effect runs.
+#[test]
+fn the_plugin_browser_adds_every_stock_emulation() {
+    use scythe_engine::builtin::Builtin;
+    let mut t = TestApp::live("browser_stock");
+    let drums = t.track("Drums").id;
+    for b in Builtin::ALL.into_iter().filter(|b| b.stock().is_some()) {
+        t.click("Track Drums");
+        t.wait_has("Add plugin");
+        let over = egui::pos2(t.rect("Add plugin").center().x, super::SIZE.y / 2.0);
+        t.scroll_to(over, "Add plugin");
+        t.click("Add plugin");
+        t.scroll_to(over, b.label());
+        t.click(b.label());
+        let index = t.track("Drums").fx.len() - 1;
+        let slot = t.track("Drums").fx[index].clone();
+        assert_eq!(slot.name, b.slot().name, "{}", b.label());
+        assert_eq!(stock_state(&slot), Some(b.default_state()), "{}", b.label());
+        let owner = FxOwner::Track(drums);
+        t.until(b.label(), 10.0, move |t| {
+            let slots = crate::ui::fx_editor::chain_slots(t.app(), &owner);
+            t.app().engine.fx().instance_at(&owner, &slots, &[index]).is_some()
+        });
+    }
 }

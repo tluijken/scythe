@@ -40,7 +40,7 @@ pub enum FxCommand {
     Add {
         track: TrackRef,
         /// A catalog id such as `builtin:compressor`, `container` for an empty FX container,
-        /// or an exact name.
+        /// or an exact name (a stock effect also by its Scythe or REAPER name: `ScyTune`, `ReaTune`).
         plugin: String,
         /// Position in the chain, from 0.
         #[serde(default)]
@@ -341,6 +341,8 @@ pub struct CatalogEntry {
     pub id: String,
     pub name: String,
     pub format: String,
+    /// Whether it plays MIDI notes.
+    pub instrument: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -364,34 +366,55 @@ fn catalog_of(installed: &scythe_engine::plugin_scan::Snapshot) -> Vec<(CatalogE
         .iter()
         .map(|b| {
             let entry = CatalogEntry {
-                id: format!("builtin:{}", b.label().to_lowercase().replace(' ', "-")),
+                id: builtin_id(*b),
                 name: b.label().into(),
                 format: "built in".into(),
+                instrument: b.is_instrument(),
             };
             (entry, b.slot())
         })
         .collect();
     out.extend(installed.clap.iter().map(|d| {
-        let entry = CatalogEntry { id: format!("clap:{}", d.id), name: d.name.clone(), format: "CLAP".into() };
+        let entry = CatalogEntry {
+            id: format!("clap:{}", d.id),
+            name: d.name.clone(),
+            format: "CLAP".into(),
+            instrument: d.is_instrument(),
+        };
         (entry, scythe_engine::fx::clap_slot(d))
     }));
     out.extend(installed.lv2.iter().map(|i| {
-        let entry = CatalogEntry { id: format!("lv2:{}", i.uri), name: i.name.clone(), format: "LV2".into() };
+        let entry = CatalogEntry {
+            id: format!("lv2:{}", i.uri),
+            name: i.name.clone(),
+            format: "LV2".into(),
+            instrument: i.instrument,
+        };
         (entry, scythe_engine::fx::lv2_slot(i))
     }));
     out.extend(installed.vst3.iter().map(|i| {
-        let entry = CatalogEntry { id: format!("vst3:{}", i.name), name: i.name.clone(), format: "VST3".into() };
+        let entry = CatalogEntry {
+            id: format!("vst3:{}", i.name),
+            name: i.name.clone(),
+            format: "VST3".into(),
+            instrument: i.instrument,
+        };
         (entry, scythe_engine::fx::vst3_slot(i))
     }));
     out
 }
 
-/// Built-in effects first: they never depend on the plugin scan.
+fn builtin_id(b: Builtin) -> String {
+    format!("builtin:{}", b.label().to_lowercase().replace(' ', "-"))
+}
+
+/// Built-in effects first: they never depend on the plugin scan. They are also found by
+/// Scythe's and REAPER's names for them (`ScyTune`, `ReaTune`).
 fn find_plugin(session: &Session, wanted: &str) -> Option<FxSlot> {
     let builtin = Builtin::ALL.iter().find(|b| {
-        let id = format!("builtin:{}", b.label().to_lowercase().replace(' ', "-"));
-        id == wanted
+        builtin_id(**b) == wanted
             || b.label().eq_ignore_ascii_case(wanted)
+            || b.stock().is_some_and(|s| s.own.eq_ignore_ascii_case(wanted) || s.name.eq_ignore_ascii_case(wanted))
             || (matches!(b, Builtin::ScytheEq) && wanted == "builtin:scythe-eq")
     });
     if let Some(b) = builtin {

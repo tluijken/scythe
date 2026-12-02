@@ -2611,7 +2611,7 @@
           ]
         },
         "plugin": {
-          "description": "A catalog id such as `builtin:compressor`, `container` for an empty FX container,\nor an exact name.",
+          "description": "A catalog id such as `builtin:compressor`, `container` for an empty FX container,\nor an exact name (a stock effect also by its Scythe or REAPER name: `ScyTune`, `ReaTune`).",
           "type": "string"
         },
         "take": {

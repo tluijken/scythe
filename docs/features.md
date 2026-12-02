@@ -303,11 +303,19 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   ScyVoice (ReaVoice) plays a copy of the input per MIDI note it receives, shifted by the note's
   distance from the centre note, with REAPER's envelope, velocity levels, voice count, MIDI
   channel and 96 ms lookahead.
-- **Built-ins**: The same effects are offered as built-ins in the plugin browser (equalizer, gate,
-  compressor, delay, convolution reverb, limiter, multiband compressor) with editable parameters
-  (the inspector's parameter rows, `fx.params` and `fx.set_param`), and are saved in REAPER's own
-  format, so REAPER opens them as ReaEQ, ReaGate, ReaComp, ReaDelay, ReaVerb, ReaLimit and
-  ReaXcomp.
+- **Built-ins**: The same effects are offered as built-ins in the plugin browser and `fx.catalog`
+  (equalizer, gate, compressor, delay, convolution reverb, limiter, multiband compressor,
+  algorithmic reverb, pitch shifter, tuner, synth, drum synth, voice multiplier, MIDI control,
+  FFT EQ, surround panner, classic surround panner, hardware insert, network audio stream,
+  NINJAM client, SHOUTcast stream; the synths and the voice multiplier listed as instruments)
+  with editable parameters (the inspector's parameter rows, `fx.params` and `fx.set_param`), and
+  are saved in REAPER's own format, so REAPER opens them as its Rea* plugins. A newly added
+  pitch shifter, tuner, drum synth, voice multiplier, surround panner or network effect holds
+  what REAPER 7.73 writes for a freshly added instance on a stereo track (slot title, pin
+  maps and state, read from headless REAPER after `TrackFX_AddByName`), except the string bytes ReaCast leaves uninitialised, which are zero.
+  The network ones start quiet: ScyStream receives (REAPER's default), ScyNINJAM waits for a
+  login and ScyCast does not broadcast. ScySampler is not offered: it needs a sample, and no
+  editor loads one yet.
 - **Stock effect editors**: The stock effects (ScyEQ, ScyComp, ScyXcomp, ScyGate, ScyLimit,
   ScyDelay, ScyFir, ScyVerbate, ScyVerb, ScySynth, ScyInsert, ScyControlMIDI) get **Edit** too,
   opening a graphical editor in a resizable window (for a track's or the master's effects, input
