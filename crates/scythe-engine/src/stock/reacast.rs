@@ -1,10 +1,10 @@
 //! ReaCast: streams the track's audio as MP3 to a SHOUTcast server while passing it through
 //! unchanged. The state REAPER 7.73 stores (1564 bytes): `f64 gain` (the stream's amplitude,
-//! 0 to 1), then six 256-byte strings `host:port, password, server description, genre, URL,
-//! current title`, then `u32 (0), u32 sample rate, u32 channels, u32 bitrate (kbps), u32
+//! 0 to 1), then 256-byte strings `host:port, password, server description, genre`, `u32
+//! public` (whether the server lists the stream in its directory, sent as `icy-pub`), 256-byte
+//! strings `URL, current title`, then `u32 sample rate, u32 channels, u32 bitrate (kbps), u32
 //! broadcast`. Bytes REAPER leaves uninitialised past the end of each string are kept as they
-//! are. Whether to publish the server in the directory is not stored, and REAPER sends
-//! `icy-pub:0` either way.
+//! are.
 //!
 //! On the wire (SHOUTcast 1): the source connects to the port after the one given, sends the
 //! password and, once the server answers `OK2`, its `icy-` headers and then the MP3 stream
@@ -28,6 +28,9 @@ use crate::fx::{Effect, ProcessContext};
 
 pub const STATE_LEN: usize = 1564;
 const TEXT: usize = 256;
+/// Where the strings start: host, password, description, genre, URL, title.
+const TEXTS: [usize; 6] = [8, 264, 520, 776, 1036, 1292];
+const PUBLIC: usize = 1032;
 pub const RATES: [u32; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 pub const BITRATES: [u32; 17] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
 const RING_SECONDS: usize = 4;
@@ -42,6 +45,7 @@ pub struct Settings {
     pub password: String,
     pub description: String,
     pub genre: String,
+    pub public: bool,
     pub url: String,
     pub title: String,
     pub sample_rate: u32,
@@ -55,7 +59,7 @@ fn word(chunk: &[u8], at: usize) -> Option<u32> {
 }
 
 fn text_at(chunk: &[u8], i: usize) -> String {
-    let b = &chunk[8 + i * TEXT..8 + (i + 1) * TEXT];
+    let b = &chunk[TEXTS[i]..TEXTS[i] + TEXT];
     String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).into_owned()
 }
 
@@ -70,6 +74,7 @@ impl Settings {
             password: text_at(chunk, 1),
             description: text_at(chunk, 2),
             genre: text_at(chunk, 3),
+            public: word(chunk, PUBLIC)? != 0,
             url: text_at(chunk, 4),
             title: text_at(chunk, 5),
             sample_rate: word(chunk, 1548)?,
@@ -87,15 +92,19 @@ impl Settings {
         chunk[0..8].copy_from_slice(&self.gain.to_le_bytes());
         let texts = [&self.host, &self.password, &self.description, &self.genre, &self.url, &self.title];
         for (i, t) in texts.into_iter().enumerate() {
-            let field = &mut chunk[8 + i * TEXT..8 + (i + 1) * TEXT];
+            let field = &mut chunk[TEXTS[i]..TEXTS[i] + TEXT];
             let old = field.iter().position(|&c| c == 0).unwrap_or(TEXT - 1);
             let n = t.len().min(TEXT - 1);
             field[..n].copy_from_slice(&t.as_bytes()[..n]);
             field[n..(old + 1).max(n + 1).min(TEXT)].fill(0);
         }
-        for (at, v) in
-            [(1548, self.sample_rate), (1552, self.channels), (1556, self.bitrate), (1560, self.broadcast as u32)]
-        {
+        for (at, v) in [
+            (PUBLIC, self.public as u32),
+            (1548, self.sample_rate),
+            (1552, self.channels),
+            (1556, self.bitrate),
+            (1560, self.broadcast as u32),
+        ] {
             chunk[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
     }
@@ -125,8 +134,8 @@ impl Settings {
 pub fn login_headers(s: &Settings) -> String {
     let (_, _, bitrate) = s.encoder();
     format!(
-        "icy-name:{}\r\nicy-genre:{}\r\nicy-pub:0\r\nicy-br:{bitrate}\r\nicy-url:{}\r\nicy-genre:{}\r\nicy-reset:1\r\n\r\n",
-        s.description, s.genre, s.url, s.genre
+        "icy-name:{}\r\nicy-genre:{}\r\nicy-pub:{}\r\nicy-br:{bitrate}\r\nicy-url:{}\r\nicy-genre:{}\r\nicy-reset:1\r\n\r\n",
+        s.description, s.genre, s.public as u8, s.url, s.genre
     )
 }
 
@@ -534,10 +543,10 @@ mod tests {
         let mut c = vec![0u8; STATE_LEN];
         c[0..8].copy_from_slice(&1f64.to_le_bytes());
         for (i, t) in ["127.0.0.1:18000", "PASSWORD2", "DESCRIPTION3", "GENRE4", "URL5", "TITLE7"].iter().enumerate() {
-            c[8 + i * TEXT..8 + i * TEXT + t.len()].copy_from_slice(t.as_bytes());
+            c[TEXTS[i]..TEXTS[i] + t.len()].copy_from_slice(t.as_bytes());
         }
         c[8 + 100] = 0x26;
-        c[8 + 5 * TEXT + 200] = 0xff;
+        c[TEXTS[5] + 200] = 0xff;
         for (at, v) in [(1548, 44100u32), (1552, 2), (1556, 128)] {
             c[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
@@ -574,6 +583,7 @@ mod tests {
             password: "hunter2".into(),
             description: "Live set".into(),
             genre: "Rock".into(),
+            public: true,
             url: "http://radio.example".into(),
             title: "Song".into(),
             sample_rate: 48000,
@@ -586,11 +596,56 @@ mod tests {
         let saved = fx.save_state().unwrap();
         assert_eq!(saved.len(), STATE_LEN);
         assert_eq!(&saved[8..27], b"radio.example:8010\0");
-        assert_eq!(&saved[8 + TEXT..8 + TEXT + 8], b"hunter2\0");
-        assert_eq!(&saved[8 + 5 * TEXT..8 + 5 * TEXT + 7], b"Song\0\0\0");
-        assert_eq!(saved[8 + 5 * TEXT + 200], 0xff, "bytes past a string stay as REAPER left them");
+        assert_eq!(&saved[264..272], b"hunter2\0");
+        assert_eq!(&saved[1292..1299], b"Song\0\0\0");
+        assert_eq!(&saved[1032..1036], &1u32.to_le_bytes());
+        assert_eq!(saved[1292 + 200], 0xff, "bytes past a string stay as REAPER left them");
         assert_eq!(&saved[1548..1564], &[0x80, 0xbb, 0, 0, 1, 0, 0, 0, 192, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(Cast::new(&saved, 48000, false).unwrap().settings(), &s);
+    }
+
+    /// States as REAPER 7.73 read them in a headless render to a fake server: one with the
+    /// public flag, URL and title where REAPER keeps them, and one written as if the six strings
+    /// were evenly spaced, whose `url` REAPER took for the public flag and whose title it read
+    /// four bytes in (`song=e`).
+    #[test]
+    fn reads_the_fields_where_reaper_does() {
+        let text = |s: &str| {
+            let mut b = s.as_bytes().to_vec();
+            b.resize(TEXT, 0);
+            b
+        };
+        let tail = |words: [u32; 4]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut placed = 1f64.to_le_bytes().to_vec();
+        for t in ["127.0.0.1:18371", "secret", "Desc", "Genre"] {
+            placed.extend(text(t));
+        }
+        placed.extend(1u32.to_le_bytes());
+        placed.extend(text("http://a.example/radio"));
+        placed.extend(text("Song Title"));
+        placed.extend(tail([44100, 2, 128, 1]));
+        let s = Settings::parse(&placed).unwrap();
+        assert_eq!(
+            login_headers(&s),
+            "icy-name:Desc\r\nicy-genre:Genre\r\nicy-pub:1\r\nicy-br:128\r\nicy-url:http://a.example/radio\r\nicy-genre:Genre\r\nicy-reset:1\r\n\r\n"
+        );
+        assert!(
+            title_request(&s, "127.0.0.1")
+                .starts_with("GET /admin.cgi?pass=secret&mode=updinfo&song=Song%20Title HTTP/1.0\r\n")
+        );
+        let mut placed_out = placed.clone();
+        s.write(&mut placed_out);
+        assert_eq!(placed_out, placed);
+
+        let mut even = 1f64.to_le_bytes().to_vec();
+        for t in ["127.0.0.1:18350", "secret", "desc", "genre", "url", "title"] {
+            even.extend(text(t));
+        }
+        even.extend(tail([0, 44100, 2, 128]));
+        even.extend(1u32.to_le_bytes());
+        let s = Settings::parse(&even).unwrap();
+        assert!(s.public && s.url.is_empty() && s.title == "e", "{s:?}");
+        assert!(login_headers(&s).contains("icy-pub:1\r\nicy-br:128\r\nicy-url:\r\n"));
     }
 
     #[test]

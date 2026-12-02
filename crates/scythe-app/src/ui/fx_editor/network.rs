@@ -701,6 +701,7 @@ pub(super) mod tests {
             password: String::new(),
             description: String::new(),
             genre: String::new(),
+            public: false,
             url: String::new(),
             title: String::new(),
             sample_rate: 44100,

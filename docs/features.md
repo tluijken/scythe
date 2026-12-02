@@ -279,7 +279,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   the other users' intervals one interval later on the interval grid with a metronome; it
   passes audio through until connected and connects only when asked, as REAPER does. ScyCast
   (ReaCast) streams the track as constant-bitrate MP3 to a SHOUTcast server with REAPER's login,
-  `icy-` headers and title updates, passing the audio through. All three read and write
+  `icy-` headers (`icy-pub` from the state's directory flag) and title updates, passing the audio through. All three read and write
   REAPER's state, keep their sockets and encoders on threads of their own (the audio thread
   only hands samples over lock-free rings), and touch the network only when the project's
   settings (enabled, broadcast) or a connect say so. Project renders and exports (not mix analyses, glue,
