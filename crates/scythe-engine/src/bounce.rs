@@ -436,11 +436,15 @@ pub struct Finish {
     pub normalize: Option<Normalize>,
     pub dither: bool,
     pub noise_shape: bool,
+    /// A render the user asked for (a project render or export): network effects stream while
+    /// it runs, as REAPER's do. Analyses, glue, freeze and subproject renders stay off the
+    /// network.
+    pub network: bool,
 }
 
 impl Finish {
     pub fn from_settings(s: &RenderSettings) -> Self {
-        Self { normalize: s.normalize, dither: s.dither, noise_shape: s.noise_shape }
+        Self { normalize: s.normalize, dither: s.dither, noise_shape: s.noise_shape, network: false }
     }
 }
 
@@ -461,7 +465,7 @@ pub fn render_blocks(
         sink(l, r);
         Ok(())
     };
-    render_mix(played.as_ref(), pool, range, sample_rate, sink, progress)
+    render_mix(played.as_ref(), pool, range, sample_rate, false, sink, progress)
 }
 
 /// Renders the mix of `range` block by block into `sink`.
@@ -470,6 +474,7 @@ fn render_mix(
     pool: &MediaPool,
     range: TimeRange,
     sample_rate: u32,
+    network: bool,
     mut sink: impl FnMut(&[f32], &[f32], &[Vec<f32>]) -> Result<(), BounceError>,
     mut progress: impl FnMut(f32),
 ) -> Result<(), BounceError> {
@@ -480,7 +485,7 @@ fn render_mix(
     // connections a render's network effects open) rather than starting them again.
     let mut fx = FxRegistry::new(sample_rate);
     fx.project_dir = project.path.as_deref().and_then(Path::parent).map(Into::into);
-    fx.render = true;
+    fx.render = network;
     let mut build = || RenderGraph::build(project, pool, &mut MeterRegistry::default(), &mut fx, sample_rate);
     let mut graph = build();
     let start = (range.start * sample_rate as f64).round() as i64;
@@ -795,7 +800,7 @@ fn render_wav(
 ) -> Result<(), BounceError> {
     let Some(normalize) = finish.normalize else {
         let mut out = SampleWriter::create(path, sample_rate, channels, depth, finish, file)?;
-        render_mix(project, pool, range, sample_rate, |l, r, extra| out.write(l, r, extra), progress)?;
+        render_mix(project, pool, range, sample_rate, finish.network, |l, r, extra| out.write(l, r, extra), progress)?;
         return Ok(out.writer.finalize()?);
     };
     // Normalising needs the whole render measured first; it is kept in a float file rather
@@ -812,6 +817,7 @@ fn render_wav(
             pool,
             range,
             sample_rate,
+            finish.network,
             |l, r, extra| {
                 measure.push(l, r);
                 tmp.write(l, r, extra)

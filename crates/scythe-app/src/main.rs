@@ -146,16 +146,10 @@ fn render_headless(
     let range = range.unwrap_or_else(|| scythe_core::TimeRange::new(0.0, project.length()));
     let pool = scythe_session::render::load_media(&project, rate, Default::default(), &[range]);
     let started = std::time::Instant::now();
-    scythe_engine::bounce::bounce_to_wav(
-        &project,
-        &pool,
-        range,
-        rate,
-        scythe_engine::bounce::BitDepth::Int24,
-        out,
-        |_| {},
-    )
-    .map_err(|e| e.to_string())?;
+    use scythe_engine::bounce::{BitDepth, Encoding, Finish, bounce_finished};
+    let finish = Finish { network: true, ..Finish::default() };
+    bounce_finished(&project, &pool, range, rate, 2, Encoding::wav(BitDepth::Int24), out, finish, |_| {})
+        .map_err(|e| e.to_string())?;
     eprintln!("rendered {:.1} s in {:.1} s to {}", range.length(), started.elapsed().as_secs_f64(), out.display());
     Ok(())
 }

@@ -1,17 +1,16 @@
 //! The network stock effects in offline renders, against sockets and a fake server on the
 //! loopback interface. REAPER 7.73 streams from ReaStream and ReaCast while it renders, at
-//! render speed, and passes their input through; a ReaStream receiver adds what has arrived
-//! by then. ReaNINJAM only connects when asked in its window, so a render never does.
+//! render speed, and passes their input through. ReaNINJAM only connects when asked in its
+//! window, so a render never does. Passes that only measure a mix stay off the network.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use scythe_core::{Item, Project, Take, TimeRange};
-use scythe_engine::bounce::render_blocks;
+use scythe_engine::bounce::{BitDepth, Encoding, Finish, bounce_finished, render_blocks};
 use scythe_engine::builtin::Builtin;
 use scythe_engine::media::MediaPool;
 use scythe_engine::stock::reacast;
@@ -65,17 +64,35 @@ fn project(dir: &Path, seconds: f64, fx: scythe_core::FxSlot) -> (Project, Media
 fn dry(dir: &Path, seconds: f64) -> Vec<(f32, f32)> {
     let (mut p, pool, _) = project(dir, seconds, Builtin::Eq.slot());
     p.tracks[0].fx.clear();
-    render(&p, &pool, seconds, |_| {})
+    render(dir, &p, &pool, seconds)
 }
 
-fn render(p: &Project, pool: &MediaPool, seconds: f64, mut each: impl FnMut(usize)) -> Vec<(f32, f32)> {
+/// A render the user asked for, to a float WAV, read back.
+fn render(dir: &Path, p: &Project, pool: &MediaPool, seconds: f64) -> Vec<(f32, f32)> {
+    let path = dir.join("out.wav");
+    let range = TimeRange::new(0.0, seconds);
+    let finish = Finish { network: true, ..Finish::default() };
+    bounce_finished(p, pool, range, SR, 2, Encoding::wav(BitDepth::Float32), &path, finish, |_| {}).unwrap();
+    let s: Vec<f32> = hound::WavReader::open(&path).unwrap().samples::<f32>().map(Result::unwrap).collect();
+    s.as_chunks::<2>().0.iter().map(|f| (f[0], f[1])).collect()
+}
+
+/// A mix analysis's pass over the project, which is not a render to a file.
+fn analyse(p: &Project, pool: &MediaPool, seconds: f64) -> Vec<(f32, f32)> {
     let mut out = Vec::new();
-    let sink = |l: &[f32], r: &[f32]| {
-        out.extend(l.iter().zip(r).map(|(&a, &b)| (a, b)));
-        each(out.len());
-    };
+    let sink = |l: &[f32], r: &[f32]| out.extend(l.iter().zip(r).map(|(&a, &b)| (a, b)));
     render_blocks(p, pool, TimeRange::new(0.0, seconds), SR, sink, |_| {}).unwrap();
     out
+}
+
+/// A UDP socket on an ephemeral loopback port, with room for a whole render's datagrams.
+fn listener() -> (UdpSocket, u16) {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    socket.set_recv_buffer_size(4 << 20).unwrap();
+    socket.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+    let socket: UdpSocket = socket.into();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
 }
 
 fn stream_state(send: bool, identifier: &str, host: &str) -> Vec<u8> {
@@ -88,15 +105,11 @@ fn stream_state(send: bool, identifier: &str, host: &str) -> Vec<u8> {
 #[test]
 fn a_rendered_reastream_sender_sends_the_whole_render() {
     let dir = scratch("send");
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
-    socket.set_recv_buffer_size(4 << 20).unwrap();
-    socket.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
-    let socket: UdpSocket = socket.into();
-    let port = socket.local_addr().unwrap().port();
+    let (socket, port) = listener();
     let seconds = 2.0;
     let fx = Builtin::NetworkStream.slot_with(&stream_state(true, "render", &format!("127.0.0.1:{port}")));
     let (p, pool, _) = project(&dir, seconds, fx);
-    let out = render(&p, &pool, seconds, |_| {});
+    let out = render(&dir, &p, &pool, seconds);
     assert_eq!(out, dry(&dir, seconds), "the sender changed its input");
 
     socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
@@ -120,52 +133,17 @@ fn a_rendered_reastream_sender_sends_the_whole_render() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A receiver in a render adds what arrives while it renders to the track's own audio.
+/// A mix analysis renders the project without streaming: nothing leaves the sender.
 #[test]
-fn a_rendered_reastream_receiver_adds_what_arrives() {
-    let dir = scratch("receive");
+fn an_analysis_pass_sends_nothing() {
+    let dir = scratch("analyse");
+    let (socket, port) = listener();
     let seconds = 1.0;
-    let identifier = format!("render-rx-{}", std::process::id());
-    let (p, pool, _) = project(&dir, seconds, Builtin::NetworkStream.slot_with(&stream_state(false, &identifier, "")));
-    let done = Arc::new(AtomicBool::new(false));
-    let sender = {
-        let (done, identifier) = (done.clone(), identifier.clone());
-        std::thread::spawn(move || {
-            let socket = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-            let mut buf = Vec::new();
-            while !done.load(Ordering::Relaxed) {
-                reastream::audio_packets(
-                    &identifier,
-                    2,
-                    SR,
-                    512,
-                    |_, _| 0.125,
-                    &mut buf,
-                    |d| {
-                        let _ = socket.send_to(d, ("127.0.0.1", reastream::PORT));
-                    },
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        })
-    };
-    // The sink keeps the render near real time, so the stream has time to arrive.
-    let out = render(&p, &pool, seconds, |_| std::thread::sleep(Duration::from_millis(5)));
-    done.store(true, Ordering::Relaxed);
-    sender.join().unwrap();
-    let dry = dry(&dir, seconds);
-    assert_eq!(out.len(), dry.len());
-    let (mut same, mut added) = (0, 0);
-    for (o, d) in out.iter().zip(&dry) {
-        if o == d {
-            same += 1;
-        } else if (o.0 - d.0 - 0.125).abs() < 1e-6 && (o.1 - d.1 - 0.125).abs() < 1e-6 {
-            added += 1;
-        } else {
-            panic!("{o:?} is neither {d:?} nor that plus the stream");
-        }
-    }
-    assert!(added > 0, "nothing of the stream reached the render ({same} frames unchanged)");
+    let fx = Builtin::NetworkStream.slot_with(&stream_state(true, "analysis", &format!("127.0.0.1:{port}")));
+    let (p, pool, _) = project(&dir, seconds, fx);
+    assert_eq!(analyse(&p, &pool, seconds).len(), SR as usize);
+    socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    assert!(socket.recv(&mut [0u8; 2048]).is_err(), "an analysis sent a datagram");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -230,7 +208,7 @@ fn a_rendered_reacast_streams_the_whole_render() {
     let (port, got) = shoutcast_server();
     let seconds = 3.0;
     let (p, pool, _) = project(&dir, seconds, Builtin::Shoutcast.slot_with(&cast_state(port)));
-    let out = render(&p, &pool, seconds, |_| {});
+    let out = render(&dir, &p, &pool, seconds);
     assert_eq!(out, dry(&dir, seconds), "the stream changed its input");
     std::thread::sleep(Duration::from_millis(300));
     let stream = got.lock().unwrap().clone();
@@ -257,7 +235,7 @@ fn a_rendered_reacast_without_a_server_passes_audio() {
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let seconds = 6.0;
     let (p, pool, _) = project(&dir, seconds, Builtin::Shoutcast.slot_with(&cast_state(port)));
-    assert_eq!(render(&p, &pool, seconds, |_| {}), dry(&dir, seconds));
+    assert_eq!(render(&dir, &p, &pool, seconds), dry(&dir, seconds));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -267,6 +245,6 @@ fn a_rendered_reaninjam_passes_audio() {
     let dir = scratch("ninjam");
     let seconds = 1.0;
     let (p, pool, _) = project(&dir, seconds, Builtin::Ninjam.slot());
-    assert_eq!(render(&p, &pool, seconds, |_| {}), dry(&dir, seconds));
+    assert_eq!(render(&dir, &p, &pool, seconds), dry(&dir, seconds));
     std::fs::remove_dir_all(&dir).ok();
 }

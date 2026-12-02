@@ -37,7 +37,7 @@ pub fn render_project(project: &Project, selection: &RenderSelection) -> Result<
         if let Some(dir) = job.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        let finish = Finish::from_settings(&settings);
+        let finish = Finish { network: true, ..Finish::from_settings(&settings) };
         bounce_finished(
             &source,
             &pool,

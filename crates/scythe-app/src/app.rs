@@ -696,6 +696,7 @@ impl ScytheApp {
             self.last_render_dir = path.parent().map(Path::to_owned);
             vec![(self.project.clone(), path)]
         };
+        finish.network = true;
         let rate = encoding.sample_rate().unwrap_or_else(|| {
             scythe_core::render_settings::RenderSettings::from_project(&self.project).render_rate(&self.project)
         });

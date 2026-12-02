@@ -282,8 +282,8 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   `icy-` headers and title updates, passing the audio through. All three read and write
   REAPER's state, keep their sockets and encoders on threads of their own (the audio thread
   only hands samples over lock-free rings), and touch the network only when the project's
-  settings (enabled, broadcast) or a connect say so. Offline renders (and the mix analyses that render)
-  stream as REAPER 7.73's do: ScyStream sends every rendered block at render speed and a
+  settings (enabled, broadcast) or a connect say so. Project renders and exports (not mix analyses, glue,
+  applying FX, freeze or subproject renders) stream as REAPER 7.73's do: ScyStream sends every rendered block at render speed and a
   receiver adds what has arrived by then (little in a render faster than real time); ScyCast
   connects, streams the whole render at render speed and closes when it ends (a render waits
   for the encoder and the server rather than losing audio, and goes on without the stream if
