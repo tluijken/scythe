@@ -139,6 +139,10 @@ pub fn typing_box<P: Params + ?Sized>(cx: &mut P, ui: &mut Ui, rect: Rect, id: u
     let resp = ui.put(rect.shrink2(vec2(0.0, (rect.height() - 22.0).max(0.0) / 2.0)), edit);
     if first {
         resp.request_focus();
+        // Selected, so what is typed replaces the value instead of running on from it.
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), resp.id).unwrap_or_default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&text)));
+        state.store(ui.ctx(), resp.id);
     }
     let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
     if escape {

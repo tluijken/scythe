@@ -93,7 +93,10 @@ fn network_and_tuner_editors_change_their_effects() {
     assert!(reastream::Settings::parse(&state(&t, stream)).unwrap().send);
     type_into(&mut t, "Destination", "127.0.0.1:58799");
     assert_eq!(&state(&t, stream)[44..60], b"127.0.0.1:58799\0");
-    for _ in 0..3 {
+    let channels = t.h.get_by_role_and_label(Role::SpinButton, "2").rect();
+    type_over(&mut t, channels, "4");
+    assert_eq!(reastream::Settings::parse(&state(&t, stream)).unwrap().channels, 4, "a typed parameter");
+    for _ in 0..4 {
         t.key_mod(Modifiers::COMMAND, Key::Z);
     }
     assert_eq!(state(&t, stream), fresh, "undo takes the typed settings back");
