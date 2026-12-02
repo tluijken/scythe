@@ -165,6 +165,7 @@ fn every_stock_emulation_can_be_added() {
         ("builtin:drum-synth", "ScySynDr"),
         ("builtin:sampler", "ScySampler"),
         ("builtin:voice-multiplier", "ScyVoice"),
+        ("builtin:vocoder", "ScyVocode"),
         ("builtin:surround-panner", "ScySurroundPan"),
         ("builtin:classic-surround-panner", "ScySurround"),
         ("builtin:network-audio-stream", "ScyStream"),

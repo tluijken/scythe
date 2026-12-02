@@ -22,6 +22,7 @@ pub enum Builtin {
     DrumSynth,
     Sampler,
     VoiceMultiplier,
+    Vocoder,
     PitchShifter,
     Tuner,
     SurroundPanner,
@@ -133,13 +134,19 @@ const VOICE_FRESH: Fresh = Fresh {
     header: "Y3Zlcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAIAAAABAAAAAAAAAAIAAAAAAAAAMAAAAAEAAAAAABAA",
     chunk: "AAAAAP////8JAAAAAACAPwAAAAAXt9E4AAAAAArXozsAAAAAzczMPAAAAADI4/E+",
 };
+/// Four inputs: the detector on 1/2, the carrier on 3/4.
+const VOCODER_FRESH: Fresh = Fresh {
+    display: "VST: ReaVocode (Cockos)",
+    header: "ZHZlcu5e7f4EAAAAAQAAAAAAAAACAAAAAAAAAAQAAAAAAAAACAAAAAAAAAACAAAAAQAAAAAAAAACAAAAAAAAABwAAAABAAAAAAAQAA==",
+    chunk: "BgAAAAAAgD8AAAAAJUkSPgAAAAAAAIA/AAAAAA==",
+};
 
 const XCOMP_DEFAULT: &str = "OAAAAAQAAAAAAAAAAABpQAAAAAAAAPA/AAAAAAAA8D8AAAAAAAAAQAAAAAAAAAAADwAAAJYAAAAFAAAAEQAAAAAAAAAAQI9AAAAAAAAA8D8AAAAAAADwPwAAAAAAAABAAAAAAAAAAAAPAAAAlgAAAAUAAAARAAAAAAAAAACIs0AAAAAAAADwPwAAAAAAAPA/AAAAAAAAAEAAAAAAAAAAAA8AAACWAAAABQAAABEAAAAAAAAAAHDXQAAAAAAAAPA/AAAAAAAA8D8AAAAAAAAAQAAAAAAAAAAADwAAAJYAAAAFAAAAEQAAAAEAAAABAAAAAAAAAAAA8D8AAAAAAAAAAAAAAAAAAAAAAgAAAA==";
 
 impl Builtin {
     /// In the plugin browser's order: Scythe's own first, so the long list of stock effects
     /// does not push it out of view.
-    pub const ALL: [Builtin; 23] = [
+    pub const ALL: [Builtin; 24] = [
         Self::ScytheEq,
         Self::Eq,
         Self::Gate,
@@ -151,6 +158,7 @@ impl Builtin {
         Self::Verbate,
         Self::PitchShifter,
         Self::Tuner,
+        Self::Vocoder,
         Self::Synth,
         Self::DrumSynth,
         Self::Sampler,
@@ -182,6 +190,7 @@ impl Builtin {
             Self::DrumSynth => "Drum synth",
             Self::Sampler => "Sampler",
             Self::VoiceMultiplier => "Voice multiplier",
+            Self::Vocoder => "Vocoder",
             Self::PitchShifter => "Pitch shifter",
             Self::Tuner => "Tuner",
             Self::SurroundPanner => "Surround panner",
@@ -203,6 +212,7 @@ impl Builtin {
             Self::DrumSynth => &DRUM_SYNTH_FRESH,
             Self::Sampler => &SAMPLER_FRESH,
             Self::VoiceMultiplier => &VOICE_FRESH,
+            Self::Vocoder => &VOCODER_FRESH,
             Self::PitchShifter => &PITCH_FRESH,
             Self::Tuner => &TUNE_FRESH,
             Self::SurroundPanner => &SURROUND_PAN_FRESH,
@@ -232,6 +242,7 @@ impl Builtin {
             Self::DrumSynth => "ReaSynDr",
             Self::Sampler => "ReaSamplOmatic5000",
             Self::VoiceMultiplier => "ReaVoice",
+            Self::Vocoder => "ReaVocode",
             Self::PitchShifter => "ReaPitch",
             Self::Tuner => "ReaTune",
             Self::SurroundPanner => "ReaSurroundPan",
@@ -283,6 +294,7 @@ impl Builtin {
             Self::DrumSynth
             | Self::Sampler
             | Self::VoiceMultiplier
+            | Self::Vocoder
             | Self::PitchShifter
             | Self::Tuner
             | Self::SurroundPanner

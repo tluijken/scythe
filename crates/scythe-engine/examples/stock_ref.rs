@@ -781,6 +781,17 @@ fn reavoice_state(params: &[f32]) -> String {
     state_with_header("Y3Zlcu5e7f4CAAAAAQAAAAAAAAACAAAAAAAAAAIAAAABAAAAAAAAAAIAAAAAAAAAMAAAAAEAAAAAABAA", &b)
 }
 
+/// ReaVocode's state: the parameter count, then wet, dry, band count, invert, stereo and
+/// ModDry.
+fn reavocode_state(params: &[f32; 6]) -> String {
+    let mut b: Vec<u8> = 6u32.to_le_bytes().to_vec();
+    b.extend(params.iter().flat_map(|v| v.to_le_bytes()));
+    state_with_header(
+        "ZHZlcu5e7f4EAAAAAQAAAAAAAAACAAAAAAAAAAQAAAAAAAAACAAAAAAAAAACAAAAAQAAAAAAAAACAAAAAAAAABwAAAABAAAAAAAQAA==",
+        &b,
+    )
+}
+
 /// The pitched material with notes for ReaVoice beside it on the same track: the centre note,
 /// a fifth up, a chord, a quiet octave and a note on channel 2.
 fn voice_template(dir: &Path) -> String {
@@ -1171,6 +1182,25 @@ fn cases() -> Vec<String> {
             p[i] = v;
         }
         add(&format!("voice_{name}"), "ReaVoice", "voice", &format!("state={}", reavoice_state(&p)));
+    }
+    // ReaVocode: the main material as the detector, the key material as the carrier on 3/4.
+    for (name, changes) in [
+        ("base", &[][..]),
+        ("bands4", &[(2, 0.0)][..]),
+        ("bands12", &[(2, 9.0 / 28.0)][..]),
+        ("bands32", &[(2, 1.0)][..]),
+        ("bands144", &[(2, 5.0)][..]),
+        ("mono", &[(4, 0.0)][..]),
+        ("invert", &[(3, 1.0)][..]),
+        ("invert_mono", &[(3, 1.0), (4, 0.0)][..]),
+        ("mix", &[(0, 0.5), (1, 0.7), (5, 0.3)][..]),
+        ("invert_mix", &[(3, 1.0), (1, 0.5), (5, 0.25)][..]),
+    ] {
+        let mut p = scythe_engine::stock::reavocode::DEFAULTS;
+        for &(i, v) in changes {
+            p[i] = v;
+        }
+        add(&format!("vocode_{name}"), "ReaVocode", "sc", &format!("state={}", reavocode_state(&p)));
     }
     c
 }

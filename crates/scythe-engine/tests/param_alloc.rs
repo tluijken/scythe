@@ -91,3 +91,40 @@ fn reafir_gain_changes_neither_allocate_nor_free() {
     COUNTING.with(|c| c.set(false));
     assert_eq!(COUNT.with(Cell::get), 0);
 }
+
+/// ReaVocode lays its bands out again when the band count changes, on the audio thread.
+#[test]
+fn reavocode_band_count_changes_neither_allocate_nor_free() {
+    let cx = StockContext { sample_rate: 48000, project_dir: None, hardware: None };
+    let carrier: Vec<f32> = (0..512).map(|i| 0.3 * ((i % 100) as f32 / 50.0 - 1.0)).collect();
+    let ctx = ProcessContext {
+        midi: None,
+        midi_from: 0,
+        sample_rate: 48000,
+        position: 0,
+        playing: true,
+        notes: None,
+        live: &[],
+        live_channel: None,
+        aux: Some((&carrier, &carrier)),
+        bpm: 120.0,
+    };
+    let mut state = 6u32.to_le_bytes().to_vec();
+    for v in scythe_engine::stock::reavocode::DEFAULTS {
+        state.extend(v.to_le_bytes());
+    }
+    let mut fx = (by_name("ReaVocode").unwrap().create)(&state, &cx).unwrap();
+    let block: Vec<f32> = (0..512).map(|i| 0.8 * (i as f32 * 0.07).sin()).collect();
+    let (mut l, mut r) = (block.clone(), block.clone());
+    fx.process(&mut l, &mut r, &ctx);
+    COUNT.with(|c| c.set(0));
+    COUNTING.with(|c| c.set(true));
+    for (i, bands) in [144.0, 4.0, 32.0, 13.0].into_iter().enumerate() {
+        fx.set_param(2, bands);
+        fx.process(&mut l, &mut r, &ctx);
+        fx.set_normalized(2, i as f64 / 4.0);
+        fx.process(&mut l, &mut r, &ctx);
+    }
+    COUNTING.with(|c| c.set(false));
+    assert_eq!(COUNT.with(Cell::get), 0);
+}

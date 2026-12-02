@@ -242,6 +242,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   | ScyTune | ReaTune | ScyPitch | ReaPitch |
   | ScyVoice | ReaVoice | ScySynDr | ReaSynDr |
   | ScySurroundPan | ReaSurroundPan | ScySurround | ReaSurround |
+  | ScyVocode | ReaVocode | | |
 
   ScyEQ, ScyVerb, ScySampler and ScyDelay settings stored in projects play through built-in equivalents (the sampler receives the track's MIDI, live input
   and MIDI an earlier effect sends; musical delay lengths follow the tempo map), as do the
@@ -315,15 +316,18 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   windowed mode as REAPER runs it, élastique and the other modes through Scythe's grain shifter.
   ScyVoice (ReaVoice) plays a copy of the input per MIDI note it receives, shifted by the note's
   distance from the centre note, with REAPER's envelope, velocity levels, voice count, MIDI
-  channel and 96 ms lookahead.
+  channel and 96 ms lookahead. ScyVocode (ReaVocode, built-in "Vocoder") is a channel vocoder:
+  the track's audio on 1/2 drives 4 to 144 bands of a carrier on 3/4 (REAPER's band centres,
+  filters and envelope times), with Invert swapping the two, Stereo averaging each pair (else its
+  left channel), and wet, dry and ModDry.
 - **Built-ins**: The same effects are offered as built-ins in the plugin browser and `fx.catalog`
   (equalizer, gate, compressor, delay, convolution reverb, limiter, multiband compressor,
-  algorithmic reverb, pitch shifter, tuner, synth, drum synth, sampler, voice multiplier, MIDI
+  algorithmic reverb, pitch shifter, tuner, vocoder, synth, drum synth, sampler, voice multiplier, MIDI
   control, FFT EQ, surround panner, classic surround panner, hardware insert, network audio
   stream, NINJAM client, SHOUTcast stream; the synths, the sampler and the voice multiplier
   listed as instruments) with editable parameters (the inspector's parameter rows, `fx.params`
   and `fx.set_param`), and are saved in REAPER's own format, so REAPER opens them as its Rea*
-  plugins. A newly added pitch shifter, tuner, drum synth, sampler, voice multiplier, surround
+  plugins. A newly added pitch shifter, tuner, vocoder, drum synth, sampler, voice multiplier, surround
   panner or network effect holds what REAPER 7.73 writes for a freshly added instance on a
   stereo track (slot title, pin maps and state, read from headless REAPER after
   `TrackFX_AddByName`), except the string bytes ReaCast leaves uninitialised, which are zero.

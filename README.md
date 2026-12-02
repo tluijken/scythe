@@ -353,8 +353,8 @@ the two renders null.
   so SWS and other extensions do not load, and ReaScript covers part of the API.
 - élastique and REAPER's own stretch modes use Scythe's phase vocoder, so stretched takes sound
   close but do not null.
-- Some stock plugins (ReaVocode, ReaSurround …) are not emulated and pass
-  audio through unless REAPER's own Linux binaries are on the VST path.
+- Some stock plugin settings (ReaFIR's dynamics modes, some ReaVerb modules) are not emulated
+  and pass audio through unless REAPER's own Linux binaries are on the VST path.
 - Video processors other than three stock presets are left out of renders.
 
 Every known difference, area by area, is in [docs/limitations.md](docs/limitations.md).

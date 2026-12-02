@@ -22,6 +22,8 @@ pub(crate) enum Unit {
     Steps(f64),
     /// From `lo` to `hi` over the full range, shown with this many decimals.
     Linear(f64, f64, usize),
+    /// A whole number, `lo` plus this many per unit of the raw value, rounded half to even.
+    Count(f64, f64),
 }
 
 /// A parameter: its index in REAPER's order, name, unit and the raw range `TrackFX_GetParam`
@@ -73,6 +75,10 @@ impl Spec {
                 let v = lo + raw * (hi - lo);
                 (v, format!("{v:.decimals$}"))
             }
+            Unit::Count(lo, per) => {
+                let v = lo + (raw * per).round_ties_even();
+                (v, format!("{v}"))
+            }
         }
     }
 
@@ -99,6 +105,7 @@ impl Spec {
             Unit::Switch => (v >= 0.5) as u8 as f64,
             Unit::Steps(n) => v.round() / n,
             Unit::Linear(lo, hi, _) => (v - lo) / (hi - lo),
+            Unit::Count(lo, per) => (v.round() - lo) / per,
         }) as f32
     }
 
@@ -112,6 +119,7 @@ impl Spec {
             Unit::Switch => (0.0, 1.0, false),
             Unit::Steps(n) => (0.0, n, false),
             Unit::Linear(lo, hi, _) => (lo, hi, false),
+            Unit::Count(lo, per) => (lo, lo + per * self.range as f64, false),
         };
         param(self.index, self.name, lo, hi, self.display(default).0.clamp(lo, hi), log)
     }

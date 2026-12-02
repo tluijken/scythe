@@ -21,6 +21,7 @@ pub mod reasyndr;
 pub mod reasynth;
 pub mod reatune;
 pub mod reaverbate;
+pub mod reavocode;
 pub mod reavoice;
 pub mod reaxcomp;
 
@@ -305,6 +306,15 @@ pub static PLUGINS: &[StockPlugin] = &[
         "56535472657663726561766F69636500",
         "voice multiplier",
         |chunk, cx| boxed(reavoice::Voices::from_reavoice(chunk, cx.sample_rate), "ScyVoice")
+    ),
+    stock!(
+        "ReaVocode",
+        "ScyVocode",
+        "reavocode.vst.so",
+        1919252068,
+        "56535472657664726561766F636F6465",
+        "vocoder",
+        |chunk, cx| boxed(reavocode::Vocoder::from_reavocode(chunk, cx.sample_rate), "ScyVocode")
     ),
 ];
 

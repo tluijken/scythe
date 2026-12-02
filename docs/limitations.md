@@ -315,11 +315,11 @@ measured.
   Scythe's row rule (REAPER then uses another), centre and side percentages both under 100 % are
   within 3e-2, and parameter changes take effect at once where REAPER glides into them over the
   next few hundred frames. ReaSurround's diffuse, bias and angle are kept but not applied.
-  Not emulated (Scythe
-  hosts REAPER's own Linux binaries when they are on the VST path, otherwise the slots pass
-  audio through): ReaVocode. Its output rings at the modulator's own frequencies rather than at
-  fixed band centres (an all-pole filter fitted to the modulator shaping the carrier, linear in
-  both levels, no latency), which a channel vocoder cannot reproduce.
+  ReaVocode's gain per band is a fit to REAPER's renders (a polynomial in the band's filter
+  coefficient, within 1e-6 of every measured band), so it nulls within 1e-5 (-100 dB, 144 bands)
+  rather than bit-exactly. With many bands at low sample rates the top bands' filters blow up
+  (NaN), as they do in REAPER; how REAPER moves between settings changed during playback was
+  not measured.
 - Network stock plugins (ScyStream, ScyNINJAM, ScyCast) in project renders: Scythe renders
   only at full speed (REAPER's "1x offline" and online render modes are not read), so a
   ScyStream receiver adds only the little that arrives while it renders, which, as in REAPER,
