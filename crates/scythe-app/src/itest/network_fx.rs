@@ -118,6 +118,15 @@ fn network_and_tuner_editors_change_their_effects() {
     assert_eq!(shown(&t), 0, "and shown on request");
     t.click_role(Role::CheckBox, "Broadcast");
     assert!(reacast::Settings::parse(&state(&t, cast)).unwrap().broadcast);
+    let listed =
+        |t: &TestApp| t.h.get_by_role_and_label(Role::CheckBox, "List in directory").accesskit_node().toggled();
+    assert_eq!(listed(&t), Some(Toggled::False));
+    t.click_role(Role::CheckBox, "List in directory");
+    assert!(reacast::Settings::parse(&state(&t, cast)).unwrap().public, "the public flag is set");
+    assert_eq!(state(&t, cast)[1032..1036], 1u32.to_le_bytes(), "where REAPER keeps it");
+    assert_eq!(listed(&t), Some(Toggled::True));
+    t.key_mod(Modifiers::COMMAND, Key::Z);
+    assert!(!reacast::Settings::parse(&state(&t, cast)).unwrap().public, "undone");
     close(&mut t, cast);
 
     let markers = [0xef, 0xbe, 0xad, 0xde, 0x0d, 0xf0, 0xad, 0xde];

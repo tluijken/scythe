@@ -567,6 +567,10 @@ pub fn cast(cx: &mut Ctx, ui: &mut Ui, rect: Rect) {
     let b = bottom.shrink2(vec2(12.0, 0.0));
     let (sw, line) = split_left(b, 130.0, 8.0);
     switch_param(cx, ui, sw, reacast::BROADCAST, "Broadcast");
+    let (public, line) = split_left(line, 160.0, 8.0);
+    if toggle(ui, public, s.public, "List in directory") {
+        set_cast(cx, "Set ScyCast directory listing", |s| s.public = !s.public);
+    }
     let (color, text) = match &cx.ed.notice {
         Some(n) => (theme::PINK, n.clone()),
         None => cast_status(&s, &status, sent),

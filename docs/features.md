@@ -299,7 +299,8 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   when set (the pan is a balance, as measured from ReaNINJAM: the far side falls linearly, the near side
   stays at unity, and a mono channel plays on both sides at its volume; none of it is saved, as
   in REAPER); ScyCast's server, port, password,
-  stream name, genre, URL, title, bitrate, sample rate and channels with the broadcast switch,
+  stream name, genre, URL, title, bitrate, sample rate and channels with the broadcast and
+  directory listing (public) switches,
   its connection and the bytes sent. Passwords stay hidden until shown. What the editors change is saved in REAPER's state
   (REAPER keeps no NINJAM login) and undoes like any FX edit; the network threads take the
   change, never the audio thread. As ReaNINJAM keeps its last login in `reaninjam.ini` beside

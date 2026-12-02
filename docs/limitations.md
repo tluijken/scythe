@@ -337,8 +337,7 @@ measured.
   while it records, has one stereo local channel, and its metronome click is its own sound; there is no chat, session
   archive or server list. ScyCast and ScyNINJAM encode with `lame` and `oggenc` (as renders
   do), so their streams are not REAPER's bytes; ScyCast speaks SHOUTcast 1 only, as ReaCast
-  does. ScyCast's editor has no switch for the directory (public) flag; the one in the
-  project is kept and sent. The editors of these effects and of ScyTune are the desktop app's; the web UI shows
+  does. The editors of these effects and of ScyTune are the desktop app's; the web UI shows
   their parameters only.
 - ReaPitch: its simple windowed mode is REAPER's own algorithm and nulls for upward shifts
   (within 1e-7) and 50 ms windows shifting down (within 2e-4); longer windows shifting down part
