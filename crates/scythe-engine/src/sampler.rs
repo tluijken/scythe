@@ -2,7 +2,7 @@
 //! pan, note range, MIDI channel, velocity response and sample offsets. Like the preview synth
 //! it is stateless: a voice is a function of the time since its note-on.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use scythe_core::units::PanLaw;
@@ -73,8 +73,44 @@ impl Rs5kSettings {
     }
 }
 
+/// Where a sampler finds its sample and the rate it plays at: what loading a sample needs,
+/// taken from the effect so the file is decoded without holding it.
+#[derive(Debug, Clone)]
+pub struct SampleLoader {
+    sample_rate: u32,
+    project_dir: Option<PathBuf>,
+}
+
+impl SampleLoader {
+    /// The path as REAPER stores it: absolute, a relative one taken from the project folder.
+    pub fn stored_path(&self, file: &Path) -> PathBuf {
+        match (file.is_absolute(), &self.project_dir) {
+            (false, Some(dir)) => dir.join(file),
+            _ => file.to_owned(),
+        }
+    }
+
+    /// The sample at `file` (relative to the project folder unless absolute), at the effect's
+    /// rate; an empty path is no sample.
+    pub fn load(&self, file: &str) -> Result<Arc<AudioData>, String> {
+        if file.is_empty() {
+            return Ok(Arc::new(AudioData { sample_rate: self.sample_rate, channels: vec![Vec::new()] }));
+        }
+        let audio = decode_sample(&self.stored_path(Path::new(file))).map_err(|e| format!("sample: {e}"))?;
+        let audio = if audio.sample_rate == self.sample_rate {
+            audio
+        } else {
+            resample(&audio, self.sample_rate).map_err(|e| e.to_string())?
+        };
+        Ok(Arc::new(audio))
+    }
+}
+
 pub struct Rs5kCompat {
     settings: Rs5kSettings,
+    /// The state as stored, whose sample path a newly loaded sample replaces.
+    chunk: Vec<u8>,
+    loader: SampleLoader,
     sample: Arc<AudioData>,
     gain: (f32, f32),
     range: (usize, usize),
@@ -105,26 +141,81 @@ struct Voice {
 }
 
 impl Rs5kCompat {
-    pub fn new(settings: Rs5kSettings, sample_rate: u32, project_dir: Option<&Path>) -> Result<Self, String> {
-        if settings.file.is_empty() {
-            return Err("no sample loaded".into());
-        }
-        let path = Path::new(&settings.file);
-        let path = match (path.is_absolute(), project_dir) {
-            (false, Some(dir)) => dir.join(path),
-            _ => path.to_owned(),
-        };
-        let audio = decode_sample(&path).map_err(|e| format!("sample: {e}"))?;
-        let audio = if audio.sample_rate == sample_rate {
-            audio
-        } else {
-            resample(&audio, sample_rate).map_err(|e| e.to_string())?
-        };
-        let frames = audio.frames();
-        let range = ((settings.start * frames as f64) as usize, ((settings.end * frames as f64) as usize).min(frames));
+    /// A sampler playing what `chunk` (REAPER's state) holds; without a sample path it stays
+    /// silent until one is loaded.
+    pub fn new(chunk: &[u8], sample_rate: u32, project_dir: Option<&Path>) -> Result<Self, String> {
+        let settings = Rs5kSettings::parse(chunk).ok_or("unreadable ScySampler settings")?;
+        let loader = SampleLoader { sample_rate, project_dir: project_dir.map(Path::to_owned) };
+        let sample = loader.load(&settings.file)?;
         let (l, r) = PanLaw::default().gains(settings.pan * 2.0 - 1.0);
         let gain = ((l * settings.volume) as f32, (r * settings.volume) as f32);
-        Ok(Self { settings, sample: Arc::new(audio), gain, range, voices: Vec::new(), events: Vec::new(), plan: None })
+        let mut s = Self {
+            settings,
+            chunk: chunk.to_vec(),
+            loader,
+            sample,
+            gain,
+            range: (0, 0),
+            voices: Vec::new(),
+            events: Vec::new(),
+            plan: None,
+        };
+        s.set_range();
+        Ok(s)
+    }
+
+    fn set_range(&mut self) {
+        let frames = self.sample.frames();
+        let (start, end) = (self.settings.start, self.settings.end);
+        self.range = ((start * frames as f64) as usize, ((end * frames as f64) as usize).min(frames));
+    }
+
+    /// The sample path as stored, empty when none is loaded.
+    pub fn file(&self) -> &str {
+        &self.settings.file
+    }
+
+    pub fn settings(&self) -> &Rs5kSettings {
+        &self.settings
+    }
+
+    /// The played part of the sample's peak level in `bins` equal stretches, from a few
+    /// hundred frames of each so a long sample costs no more than a short one.
+    pub fn overview(&self, bins: usize) -> Vec<f32> {
+        let (from, to) = self.range;
+        if to <= from || bins == 0 {
+            return Vec::new();
+        }
+        (0..bins)
+            .map(|b| {
+                let (lo, hi) = (from + (to - from) * b / bins, from + (to - from) * (b + 1) / bins);
+                let step = ((hi - lo) / 256).max(1);
+                self.sample
+                    .channels
+                    .iter()
+                    .flat_map(|c| c[lo..hi.max(lo + 1).min(to)].iter().step_by(step))
+                    .fold(0.0f32, |m, v| m.max(v.abs()))
+            })
+            .collect()
+    }
+
+    pub fn loader(&self) -> SampleLoader {
+        self.loader.clone()
+    }
+
+    /// Plays `sample` (from [`SampleLoader::load`]) from now on and stores `file` as its path.
+    /// Returns the sample it played, to be let go of outside the effect's lock.
+    pub fn set_sample(&mut self, file: &str, sample: Arc<AudioData>) -> Arc<AudioData> {
+        let nul = self.chunk.iter().position(|&b| b == 0).unwrap_or(self.chunk.len());
+        let mut chunk = file.as_bytes().to_vec();
+        chunk.extend_from_slice(self.chunk.get(nul..).unwrap_or(&[0]));
+        self.chunk = chunk;
+        self.settings.file = file.to_owned();
+        let old = std::mem::replace(&mut self.sample, sample);
+        self.voices.clear();
+        self.plan = None;
+        self.set_range();
+        old
     }
 
     fn velocity_gain(&self, velocity: u8) -> f32 {
@@ -229,6 +320,14 @@ impl Rs5kCompat {
 impl Effect for Rs5kCompat {
     fn is_instrument(&self) -> bool {
         true
+    }
+
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        Some(self.chunk.clone())
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
     }
 
     fn process(&mut self, left: &mut [f32], right: &mut [f32], ctx: &ProcessContext) {
@@ -343,6 +442,8 @@ mod tests {
         let audio = AudioData { sample_rate: 100, channels: vec![(1..=10).map(|i| i as f32).collect()] };
         let mut s = Rs5kCompat {
             settings,
+            chunk: b"x\0".to_vec(),
+            loader: SampleLoader { sample_rate: 100, project_dir: None },
             sample: Arc::new(audio),
             gain: (1.0, 1.0),
             range: (0, 10),
@@ -383,5 +484,61 @@ mod tests {
         let none = crate::fx::MidiBlock::default();
         s.process(&mut l, &mut r, &ProcessContext { midi: Some(&none), position: 6, ..ctx });
         assert_eq!(&l[..8], &[4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 0.0]);
+    }
+
+    fn note_on(s: &mut Rs5kCompat, n: usize) -> Vec<f32> {
+        let chain = crate::fx::MidiBlock { short: vec![(0, [0x90, 60, 127])], long: Vec::new(), bused: Vec::new() };
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        let ctx = ProcessContext {
+            midi: Some(&chain),
+            midi_from: 0,
+            sample_rate: 48000,
+            position: 0,
+            playing: true,
+            notes: None,
+            live: &[],
+            live_channel: None,
+            aux: None,
+            bpm: 120.0,
+        };
+        s.process(&mut l, &mut r, &ctx);
+        l
+    }
+
+    /// A fresh sampler holds no sample and plays nothing; a sample loaded later plays, and its
+    /// path replaces the empty one in the state, the settings after it kept byte for byte.
+    #[test]
+    fn a_fresh_sampler_is_silent_until_a_sample_is_loaded() {
+        let fresh = crate::builtin::Builtin::Sampler.default_state();
+        let mut s = Rs5kCompat::new(&fresh, 48000, None).unwrap();
+        assert_eq!(s.file(), "");
+        assert!(note_on(&mut s, 64).iter().all(|&v| v == 0.0));
+        assert_eq!(s.save_state().unwrap(), fresh);
+
+        let dir = std::env::temp_dir().join(format!("scythe-sampler-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(dir.join("one.wav"), spec).unwrap();
+        for _ in 0..32 {
+            w.write_sample(0.5f32).unwrap();
+        }
+        w.finalize().unwrap();
+        let loader = SampleLoader { project_dir: Some(dir.clone()), ..s.loader() };
+        let stored = loader.stored_path(Path::new("one.wav"));
+        assert_eq!(stored, dir.join("one.wav"));
+        let stored = stored.to_string_lossy().into_owned();
+        let sample = loader.load(&stored).unwrap();
+        s.set_sample(&stored, sample);
+        let out = note_on(&mut s, 64);
+        assert!(out[1..32].iter().all(|&v| v > 0.0) && out[32..].iter().all(|&v| v == 0.0), "{out:?}");
+        let state = s.save_state().unwrap();
+        assert_eq!(state, [stored.as_bytes(), &fresh[..]].concat());
+        assert_eq!(Rs5kSettings::parse(&state).unwrap().file, stored);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

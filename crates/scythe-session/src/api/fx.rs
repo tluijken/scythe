@@ -176,6 +176,18 @@ pub enum FxCommand {
         #[serde(flatten)]
         at: ChainAt,
     },
+    /// Loads the sample a ScySampler (the built-in sampler) plays.
+    #[serde(rename = "fx.sample")]
+    Sample {
+        track: TrackRef,
+        /// Position in the chain, from 0.
+        index: usize,
+        /// An audio file, relative to the project folder unless absolute; stored absolute, as
+        /// REAPER does. Empty unloads the sample.
+        file: String,
+        #[serde(flatten)]
+        at: ChainAt,
+    },
     /// Sets the effect's wet/dry mix and delta solo (playing only the difference it makes).
     #[serde(rename = "fx.wet")]
     Wet {
@@ -1003,6 +1015,24 @@ pub fn execute(session: &mut Session, command: FxCommand) -> Result<Value, ApiEr
                 Ok(f.points().len())
             })?;
             Ok(serde_json::json!({ "points": n }))
+        }
+        FxCommand::Sample { track, index, file, at } => {
+            use scythe_engine::sampler::Rs5kCompat;
+            let loc = locate(session, &track, &at)?;
+            let inst = instance(session, loc, &at, index)?;
+            let loader = inst
+                .with(|e| e.as_any_mut().and_then(|a| a.downcast_mut::<Rs5kCompat>()).map(|s| s.loader()))
+                .flatten()
+                .ok_or_else(|| ApiError::invalid("the effect is not a ScySampler"))?;
+            let stored = match file.as_str() {
+                "" => String::new(),
+                f => loader.stored_path(std::path::Path::new(f)).to_string_lossy().into_owned(),
+            };
+            let sample = loader.load(&stored).map_err(ApiError::invalid)?;
+            edit_stock(session, &inst, "Load sample", "ScySampler", |s: &mut Rs5kCompat| {
+                Ok(s.set_sample(&stored, sample))
+            })?;
+            Ok(serde_json::json!({ "file": stored }))
         }
         FxCommand::Params { track, index, at } => {
             let loc = locate(session, &track, &at)?;

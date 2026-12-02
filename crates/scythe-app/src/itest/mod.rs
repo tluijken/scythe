@@ -7,6 +7,7 @@ mod corpus;
 mod flows;
 mod nam;
 mod network_fx;
+mod sampler;
 mod scythe_eq;
 mod snapshot;
 mod tone3000_mock;

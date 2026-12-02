@@ -307,20 +307,23 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   channel and 96 ms lookahead.
 - **Built-ins**: The same effects are offered as built-ins in the plugin browser and `fx.catalog`
   (equalizer, gate, compressor, delay, convolution reverb, limiter, multiband compressor,
-  algorithmic reverb, pitch shifter, tuner, synth, drum synth, voice multiplier, MIDI control,
-  FFT EQ, surround panner, classic surround panner, hardware insert, network audio stream,
-  NINJAM client, SHOUTcast stream; the synths and the voice multiplier listed as instruments)
-  with editable parameters (the inspector's parameter rows, `fx.params` and `fx.set_param`), and
-  are saved in REAPER's own format, so REAPER opens them as its Rea* plugins. A newly added
-  pitch shifter, tuner, drum synth, voice multiplier, surround panner or network effect holds
-  what REAPER 7.73 writes for a freshly added instance on a stereo track (slot title, pin
-  maps and state, read from headless REAPER after `TrackFX_AddByName`), except the string bytes ReaCast leaves uninitialised, which are zero.
+  algorithmic reverb, pitch shifter, tuner, synth, drum synth, sampler, voice multiplier, MIDI
+  control, FFT EQ, surround panner, classic surround panner, hardware insert, network audio
+  stream, NINJAM client, SHOUTcast stream; the synths, the sampler and the voice multiplier
+  listed as instruments) with editable parameters (the inspector's parameter rows, `fx.params`
+  and `fx.set_param`), and are saved in REAPER's own format, so REAPER opens them as its Rea*
+  plugins. A newly added pitch shifter, tuner, drum synth, sampler, voice multiplier, surround
+  panner or network effect holds what REAPER 7.73 writes for a freshly added instance on a
+  stereo track (slot title, pin maps and state, read from headless REAPER after
+  `TrackFX_AddByName`), except the string bytes ReaCast leaves uninitialised, which are zero.
   The network ones start quiet: ScyStream holds REAPER's fresh state switched off (receiving,
   two channels, identifier `default`), so it opens no UDP listener until it is switched on
   (REAPER's own fresh ReaStream is on, and its ReaStream binds port 58710 even when off);
   ScyNINJAM waits for a login and ScyCast does not broadcast. Projects keep the switch they
-  were saved with. ScySampler is not offered: it needs a sample, and no
-  editor loads one yet.
+  were saved with. ScySampler starts without a sample and plays nothing until one is chosen in
+  its editor or with `fx.sample`; the sample takes over in the running effect at once, and its
+  path is stored absolute in front of the other settings, as REAPER stores it (a relative path
+  given to `fx.sample` is taken from the project folder).
 - **Stock effect editors**: The stock effects (ScyEQ, ScyComp, ScyXcomp, ScyGate, ScyLimit,
   ScyDelay, ScyFir, ScyVerbate, ScyVerb, ScySynth, ScyInsert, ScyControlMIDI) get **Edit** too,
   opening a graphical editor in a resizable window (for a track's or the master's effects, input
@@ -334,7 +337,8 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   meter; ScyGate's detector level with its opening and closing thresholds and when it stood open;
   ScyDelay's taps and their echoes on a time line with a row of values per tap; ScyFir's curve
   drawn with points over the spectrum; ScyVerbate's decay by frequency; ScyVerb's impulse
-  response; ScySynth's oscillator and envelope; ScyInsert's routing (the device's channel pairs by name) and
+  response; ScySampler's sample as a waveform with its file name, a **Choose sample…** button
+  (one undo step) and the notes it plays; ScySynth's oscillator and envelope; ScyInsert's routing (the device's channel pairs by name) and
   ping; ScyXcomp's bands split and removed; ScyControlMIDI's scale clicked key by key. Every control drags,
   scrolls, takes the arrow keys once clicked, types a value on double-click and offers
   Modulate/Learn on right-click; each drag (and each drag on the parameter rows, which stay a tab

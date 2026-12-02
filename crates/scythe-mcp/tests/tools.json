@@ -3512,6 +3512,95 @@
       "openWorldHint": false,
       "readOnlyHint": false
     },
+    "description": "Loads the sample a ScySampler (the built-in sampler) plays.\n\nControl API command `fx.sample`.",
+    "inputSchema": {
+      "properties": {
+        "chain": {
+          "default": null,
+          "description": "`track` (the default), `input` (the record input chain, on the live input the track monitors),\n`take` (with `item` and `take`), or `monitor` (the monitoring chain after the master,\nheard on the device only and never rendered; `track` is then ignored).",
+          "enum": [
+            "track",
+            "input",
+            "take",
+            "monitor",
+            null
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "description": "An audio file, relative to the project folder unless absolute; stored absolute, as\nREAPER does. Empty unloads the sample.",
+          "type": "string"
+        },
+        "index": {
+          "description": "Position in the chain, from 0.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "inside": {
+          "default": [],
+          "description": "The container the effect sits in, as positions from the top of the chain (each one\ninside the container before it); left out for the chain itself.",
+          "items": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
+        "item": {
+          "default": null,
+          "description": "For the `take` chain: the item id.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "take": {
+          "default": null,
+          "description": "For the `take` chain: the take index, the active take when left out.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "track": {
+          "anyOf": [
+            {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "A track by id (a number from a snapshot), by exact name, or `\"master\"`."
+        }
+      },
+      "required": [
+        "track",
+        "index",
+        "file"
+      ],
+      "type": "object"
+    },
+    "name": "fx_sample",
+    "title": "FX sample"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "Sets the effect's wet/dry mix and delta solo (playing only the difference it makes).\n\nControl API command `fx.wet`.",
     "inputSchema": {
       "properties": {

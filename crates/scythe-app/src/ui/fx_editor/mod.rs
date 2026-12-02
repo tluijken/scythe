@@ -10,6 +10,7 @@ mod eq;
 mod fir;
 mod misc;
 mod network;
+mod sampler;
 pub mod scythe_eq;
 mod tune;
 
@@ -54,6 +55,7 @@ pub enum Kind {
     Ninjam,
     Cast,
     Tune,
+    Sampler,
     ScytheEq,
 }
 
@@ -76,6 +78,7 @@ impl Kind {
             "ReaNINJAM" => Self::Ninjam,
             "ReaCast" => Self::Cast,
             "ReaTune" => Self::Tune,
+            "ReaSamplOmatic5000" => Self::Sampler,
             _ => return None,
         })
     }
@@ -98,6 +101,7 @@ impl Kind {
             Self::Ninjam => "ScyNINJAM",
             Self::Cast => "ScyCast",
             Self::Tune => "ScyTune",
+            Self::Sampler => "ScySampler",
             Self::ScytheEq => "ScyEQ-Pro",
         }
     }
@@ -112,6 +116,7 @@ impl Kind {
             Self::Ninjam => vec2(720.0, 560.0),
             Self::Cast => vec2(680.0, 520.0),
             Self::Tune => vec2(640.0, 520.0),
+            Self::Sampler => vec2(640.0, 400.0),
             Self::ScytheEq => vec2(1180.0, 680.0),
         }
     }
@@ -644,6 +649,7 @@ fn body(cx: &mut Ctx, ui: &mut Ui) {
             Kind::Ninjam => network::ninjam(cx, ui, content),
             Kind::Cast => network::cast(cx, ui, content),
             Kind::Tune => tune::show(cx, ui, content),
+            Kind::Sampler => sampler::show(cx, ui, content),
             Kind::ScytheEq => scythe_eq::show(cx, ui, content),
         },
     }

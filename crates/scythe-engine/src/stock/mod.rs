@@ -95,11 +95,7 @@ pub static PLUGINS: &[StockPlugin] = &[
         1920167789,
         "56535472736F6D72656173616D706C6F",
         "sampler",
-        |chunk, cx| {
-            use crate::sampler::{Rs5kCompat, Rs5kSettings};
-            let settings = Rs5kSettings::parse(chunk).ok_or("unreadable ScySampler settings")?;
-            Ok(Box::new(Rs5kCompat::new(settings, cx.sample_rate, cx.project_dir)?))
-        }
+        |chunk, cx| Ok(Box::new(crate::sampler::Rs5kCompat::new(chunk, cx.sample_rate, cx.project_dir)?))
     ),
     stock!(
         "ReaDelay",

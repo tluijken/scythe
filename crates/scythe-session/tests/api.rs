@@ -163,6 +163,7 @@ fn every_stock_emulation_can_be_added() {
         ("builtin:pitch-shifter", "ScyPitch"),
         ("builtin:tuner", "ScyTune"),
         ("builtin:drum-synth", "ScySynDr"),
+        ("builtin:sampler", "ScySampler"),
         ("builtin:voice-multiplier", "ScyVoice"),
         ("builtin:surround-panner", "ScySurroundPan"),
         ("builtin:classic-surround-panner", "ScySurround"),
@@ -184,7 +185,7 @@ fn every_stock_emulation_can_be_added() {
         .filter(|p| p["instrument"] == true)
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert_eq!(instruments, ["Synth", "Drum synth", "Voice multiplier"]);
+    assert_eq!(instruments, ["Synth", "Drum synth", "Sampler", "Voice multiplier"]);
     ok(&mut s, json!({"cmd": "fx.add", "track": t, "plugin": "ReaTune"}));
 
     let fx = &s.project.tracks[0].fx;
@@ -196,6 +197,52 @@ fn every_stock_emulation_can_be_added() {
     }
     let reloaded = scythe_core::rpp::project_from_rpp(&rpp).unwrap();
     assert_eq!(&reloaded.tracks[0].fx, fx);
+}
+
+/// A sampler loads its sample by a path relative to the project folder and stores it
+/// absolute, as REAPER does, in an undo step of its own.
+#[test]
+fn a_sampler_loads_its_sample() {
+    use scythe_engine::builtin::{Builtin, stock_state};
+    use scythe_engine::sampler::Rs5kSettings;
+    let dir = std::env::temp_dir().join(format!("scythe-sample-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("samples")).unwrap();
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(dir.join("samples/kick.wav"), spec).unwrap();
+    for i in 0..4800 {
+        w.write_sample(((i % 100) * 100) as i16).unwrap();
+    }
+    w.finalize().unwrap();
+    let mut s = session();
+    let t = add_track(&mut s, "Drums");
+    ok(&mut s, json!({"cmd": "project.save", "path": dir.join("kit.RPP")}));
+    ok(&mut s, json!({"cmd": "fx.add", "track": t, "plugin": "builtin:sampler"}));
+    ok(&mut s, json!({"cmd": "fx.add", "track": t, "plugin": "builtin:delay"}));
+    let file = |s: &Session| Rs5kSettings::parse(&stock_state(&s.project.tracks[0].fx[0]).unwrap()).unwrap().file;
+    assert_eq!(file(&s), "");
+
+    let loaded = ok(&mut s, json!({"cmd": "fx.sample", "track": t, "index": 0, "file": "samples/kick.wav"}));
+    let want = dir.join("samples/kick.wav").to_string_lossy().into_owned();
+    assert_eq!(loaded["file"], want.as_str());
+    assert_eq!(file(&s), want);
+    assert_eq!(s.history.undo_label(), Some("Load sample"));
+    let chain = ok(&mut s, json!({"cmd": "fx.list", "track": t}));
+    assert_eq!(chain[0]["running"], true);
+    let state = stock_state(&s.project.tracks[0].fx[0]).unwrap();
+    assert_eq!(state, [want.as_bytes(), &Builtin::Sampler.default_state()[..]].concat());
+
+    s.undo();
+    assert_eq!(file(&s), "");
+    let missing = execute_json(&mut s, json!({"cmd": "fx.sample", "track": t, "index": 0, "file": "gone.wav"}));
+    assert_eq!(missing.unwrap_err().kind, ErrorKind::Invalid);
+    let delay = execute_json(&mut s, json!({"cmd": "fx.sample", "track": t, "index": 1, "file": want}));
+    assert_eq!(delay.unwrap_err().kind, ErrorKind::Invalid);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

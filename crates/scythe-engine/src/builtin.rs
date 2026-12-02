@@ -20,6 +20,7 @@ pub enum Builtin {
     FftEq,
     HardwareInsert,
     DrumSynth,
+    Sampler,
     VoiceMultiplier,
     PitchShifter,
     Tuner,
@@ -58,6 +59,16 @@ const DRUM_SYNTH_FRESH: Fresh = Fresh {
     display: "VSTi: ReaSynDr (Cockos) (4 out)",
     header: "ZHNlcu9e7f4AAAAABAAAAAEAAAAAAAAAAgAAAAAAAAAEAAAAAAAAAAgAAAAAAAAADAAAAAAAAAAAABAA",
     chunk: "776t3g3wrd4AAAAA",
+};
+/// No sample: the path before the settings is empty.
+const SAMPLER_FRESH: Fresh = Fresh {
+    display: "VSTi: ReaSamplOmatic5000 (Cockos)",
+    header: "bW9zcu5e7f4AAAAAAgAAAAEAAAAAAAAAAgAAAAAAAAANAQAAAQAAAAAAEAA=",
+    chunk: concat!(
+        "AAAAAAAAAPA/AAAAAAAA4D8AAAAAAADwPwAAAAAAAAAAAAAAAAAA8D+amZmZmZmxP83MzMzMzOs/AAAAAAAAAAAcx3Ecx3HcP/yp8dJNYkA//Knx0k1iQD8A",
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwPwAAAAAAAOA/AQAAAAAAAAAAAAAAAAAAAAAA8D9AAAAAVVVVVVVVxT//////CAQCgUAggD8AAAAAAADw",
+        "PwAAAAAAAPA/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADOpCEhGmWQPwAAAAAAAPA//Knx0k1iMD8AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    ),
 };
 const SURROUND_PAN_FRESH: Fresh = Fresh {
     display: "VST: ReaSurroundPan (Cockos)",
@@ -128,7 +139,7 @@ const XCOMP_DEFAULT: &str = "OAAAAAQAAAAAAAAAAABpQAAAAAAAAPA/AAAAAAAA8D8AAAAAAAA
 impl Builtin {
     /// In the plugin browser's order: Scythe's own first, so the long list of stock effects
     /// does not push it out of view.
-    pub const ALL: [Builtin; 22] = [
+    pub const ALL: [Builtin; 23] = [
         Self::ScytheEq,
         Self::Eq,
         Self::Gate,
@@ -142,6 +153,7 @@ impl Builtin {
         Self::Tuner,
         Self::Synth,
         Self::DrumSynth,
+        Self::Sampler,
         Self::VoiceMultiplier,
         Self::MidiControl,
         Self::FftEq,
@@ -168,6 +180,7 @@ impl Builtin {
             Self::FftEq => "FFT EQ",
             Self::HardwareInsert => "Hardware insert",
             Self::DrumSynth => "Drum synth",
+            Self::Sampler => "Sampler",
             Self::VoiceMultiplier => "Voice multiplier",
             Self::PitchShifter => "Pitch shifter",
             Self::Tuner => "Tuner",
@@ -182,12 +195,13 @@ impl Builtin {
 
     /// Whether it plays MIDI notes, for listing it with the instruments.
     pub fn is_instrument(self) -> bool {
-        matches!(self, Self::Synth | Self::DrumSynth | Self::VoiceMultiplier)
+        matches!(self, Self::Synth | Self::DrumSynth | Self::Sampler | Self::VoiceMultiplier)
     }
 
     fn fresh(self) -> Option<&'static Fresh> {
         Some(match self {
             Self::DrumSynth => &DRUM_SYNTH_FRESH,
+            Self::Sampler => &SAMPLER_FRESH,
             Self::VoiceMultiplier => &VOICE_FRESH,
             Self::PitchShifter => &PITCH_FRESH,
             Self::Tuner => &TUNE_FRESH,
@@ -216,6 +230,7 @@ impl Builtin {
             Self::FftEq => "ReaFir (FFT EQ+Dynamics Processor)",
             Self::HardwareInsert => "ReaInsert",
             Self::DrumSynth => "ReaSynDr",
+            Self::Sampler => "ReaSamplOmatic5000",
             Self::VoiceMultiplier => "ReaVoice",
             Self::PitchShifter => "ReaPitch",
             Self::Tuner => "ReaTune",
@@ -265,6 +280,7 @@ impl Builtin {
                 chunk
             }
             Self::DrumSynth
+            | Self::Sampler
             | Self::VoiceMultiplier
             | Self::PitchShifter
             | Self::Tuner
