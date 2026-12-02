@@ -139,3 +139,76 @@ fn the_tuner_shows_the_note_on_the_stage_and_monitor_pages() {
     tuner_shows_a3(&s, &mut b);
     assert!(b.errors.is_empty(), "the pages logged errors: {:#?}", b.errors);
 }
+
+/// Phones in portrait, and tablets 768 and 1024 px wide either way up.
+const VIEWPORTS: [(u32, u32); 6] = [(360, 780), (390, 844), (768, 1024), (1024, 768), (1024, 1366), (1366, 1024)];
+
+/// How far the page and the element `header` reach past the viewport's width, in CSS px.
+const OVERFLOW: &str = "(() => { const h = document.querySelector(HEADER); const w = innerWidth; \
+    const right = Math.max(...[...h.querySelectorAll('*')].map(e => e.getBoundingClientRect().right)); \
+    return Math.max(0, document.documentElement.scrollWidth - w, h.scrollWidth - h.clientWidth, Math.ceil(right) - w); })()";
+
+fn overflow(b: &mut Browser, header: &str) -> f64 {
+    b.eval(&OVERFLOW.replace("HEADER", &format!("'{header}'"))).as_f64().unwrap()
+}
+
+#[test]
+fn the_stage_and_monitor_headers_fit_a_phone() {
+    let dir = test_dir("web_phone");
+    let bands = dir.join("bands");
+    let mut opened = None;
+    for band in ["The Saturday Night Band", "Wedding Covers"] {
+        std::fs::create_dir_all(bands.join(band)).unwrap();
+        let project = live_fixture(&bands.join(band));
+        let text =
+            std::fs::read_to_string(&project).unwrap().replacen("    NCHAN 2\n", &format!("    NCHAN 2\n{REATUNE}"), 1);
+        std::fs::write(&project, text).unwrap();
+        opened.get_or_insert(project);
+    }
+    let s = Scythe::server_with(&dir, opened.as_deref(), &["--live", bands.to_str().unwrap()]);
+    let Some(mut b) = Browser::start(&dir, "the_stage_and_monitor_headers_fit_a_phone") else { return };
+    s.ok(json!({"cmd": "mix.create", "musician": "Keyboard player", "own": ["Keys"]}));
+    s.ok(json!({"cmd": "setlist.create", "name": "Saturday main set", "songs": ["Opener", "Ballad"]}));
+    s.ok(json!({"cmd": "setlist.create", "name": "Encores", "songs": ["Ballad"]}));
+    let keys = s.ok(json!({"cmd": "access.create", "role": "musician", "musician": "Keyboard player"}));
+    let stage = s.ok(json!({"cmd": "access.create", "role": "stage", "name": "Stage"}));
+    let base = format!("http://{}", s.addr);
+    let mut wide = Vec::new();
+
+    for (width, height) in VIEWPORTS {
+        b.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width": width, "height": height, "deviceScaleFactor": 2, "mobile": width < 1366}),
+        );
+        // On a phone the band switch is in the stage menu.
+        let phone = width <= 560;
+        let band = if phone { "button[aria-label=\"More\"]" } else { ".setlist-head .live-switch" };
+        let stage_ready = format!(
+            "!!document.querySelector('{band}') && !!document.querySelector('button[title=\"Tuner\"]') \
+             && !!document.querySelector('select.setlist-switch')"
+        );
+        let monitor_ready = "!!document.querySelector('button[title=\"Tuner\"]')".to_owned();
+        for (page, path, header, ready) in [
+            ("setlist", stage["path"].as_str().unwrap(), ".setlist-head", stage_ready),
+            ("monitor", keys["path"].as_str().unwrap(), ".monitor-head", monitor_ready),
+        ] {
+            b.navigate(&format!("{base}{path}"));
+            b.wait_for(&format!("the {page} page's header at {width} px"), &ready);
+            std::thread::sleep(Duration::from_millis(300));
+            let mut check = |b: &mut Browser, what: &str, selector: &str| {
+                let over = overflow(b, selector);
+                if over > 0.0 {
+                    wide.push(format!("{what} reaches {over} px past a {width} px wide screen"));
+                }
+            };
+            check(&mut b, page, header);
+            if page == "setlist" && phone {
+                b.eval("document.querySelector('button[aria-label=\"More\"]').click()");
+                b.wait_for("the band switch in the stage menu", "!!document.querySelector('.stage-menu .live-switch')");
+                check(&mut b, "setlist-menu", ".stage-menu");
+            }
+        }
+    }
+    assert!(wide.is_empty(), "{wide:#?}");
+    assert!(b.errors.is_empty(), "the pages logged errors: {:#?}", b.errors);
+}

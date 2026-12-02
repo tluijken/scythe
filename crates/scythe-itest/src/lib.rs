@@ -163,6 +163,11 @@ pub struct Scythe {
 impl Scythe {
     /// `scythe-server --null-audio` on a free port with the admin token, opening `project`.
     pub fn server(dir: &Path, project: Option<&Path>) -> Self {
+        Self::server_with(dir, project, &[])
+    }
+
+    /// [`Self::server`] with `extra` arguments, such as `--live DIR`.
+    pub fn server_with(dir: &Path, project: Option<&Path>, extra: &[&str]) -> Self {
         let port = free_port();
         let control = format!("127.0.0.1:{port}");
         let access = dir.join("access.json");
@@ -171,6 +176,7 @@ impl Scythe {
         args.push(access);
         let folder = dir.to_str().unwrap();
         args.extend(["--folder", folder]);
+        args.extend(extra);
         let project = project.map(|p| p.to_str().unwrap().to_owned());
         if let Some(p) = &project {
             args.push(p);

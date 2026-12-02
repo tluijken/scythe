@@ -8,7 +8,7 @@ import { SetlistManager } from "./setlist-editor.js";
 import { Unavailable } from "./monitor.js";
 import { useStoreValue } from "./store.js";
 import { TunerButton } from "./tuner.js";
-import { FullscreenButton, Icon, Logo, Modal, OfflineVeil, StatusPill, Switch } from "./ui.js";
+import { FullscreenButton, Icon, IconButton, Logo, Modal, OfflineVeil, StatusPill, Switch, useMedia } from "./ui.js";
 
 // The projects of the server's live folder (`--live`), one per band, and the one open.
 function useLiveProjects(store, status) {
@@ -116,6 +116,9 @@ export function SetlistPage({ client, store }) {
   const { data, state, setState, supported, load } = useSetlists(client, status);
   const [editing, setEditing] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const compact = useMedia("(max-width: 900px)");
+  const phone = useMedia("(max-width: 560px)");
   const edited = useRef(false);
   const live = useLiveProjects(store, status);
   const openProject = live.projects.find((p) => p.path === live.current);
@@ -144,26 +147,41 @@ export function SetlistPage({ client, store }) {
   const autoAdvance = state?.autoAdvance ?? data.autoAdvance;
   const countIn = state?.countIn ?? active?.countIn ?? false;
   const counting = countInLabel(transport);
+  const bandSwitch = live.projects.length > 0 && html`<button class="btn big live-switch" onClick=${() => {
+      setMenu(false);
+      setPicking(true);
+    }} title="Open another band's project">
+    <span class="ellipsis">${openProject ? projectLabel(openProject) : "Project"}</span><${Icon} name="down" size=${18} /></button>`;
+  const settings = html`<label class="auto-advance"><span>Auto-advance</span>
+      <${Switch} on=${!!autoAdvance} title="Cue the next song when one ends" onChange=${(on) => run(setlistCommands.autoAdvance(on), { autoAdvance: on })} /></label>
+    <label class="auto-advance"><span>Count-in</span>
+      <${Switch} on=${!!countIn} title="Count each song in with the metronome" onChange=${(on) => run(setlistCommands.countIn(on), { countIn: on })} /></label>`;
+  const edit = html`<button class="btn big" onClick=${() => {
+    setMenu(false);
+    setEditing(true);
+  }}><${Icon} name="list" size=${18} />${compact ? "Edit setlists" : "Edit"}</button>`;
   return html`<div class="setlist-page">
     <header class="setlist-head">
-      <${Logo} size=${40} />
-      ${live.projects.length > 0 && html`<button class="btn big live-switch" onClick=${() => setPicking(true)} title="Open another band's project">
-        <span class="ellipsis">${openProject ? projectLabel(openProject) : "Project"}</span><${Icon} name="down" size=${18} /></button>`}
+      ${!phone && html`<${Logo} size=${40} />`}
+      ${!phone && bandSwitch}
       ${data.lists.length > 1
-        ? html`<select class="setlist-switch" value=${active?.index} onChange=${(e) => run(setlistCommands.use(parseInt(e.target.value, 10)), { setlist: parseInt(e.target.value, 10), current: 0 })}>
+        ? html`<select class="setlist-switch" aria-label="Setlist" value=${active?.index} onChange=${(e) => run(setlistCommands.use(parseInt(e.target.value, 10)), { setlist: parseInt(e.target.value, 10), current: 0 })}>
             ${data.lists.map((l) => html`<option value=${l.index}>${l.name}</option>`)}
           </select>`
-        : html`<div class="setlist-name">${active?.name || "No setlist"}</div>`}
+        : html`<div class="setlist-name ellipsis">${active?.name || "No setlist"}</div>`}
       <span class="grow"></span>
-      <label class="auto-advance"><span>Auto-advance</span>
-        <${Switch} on=${!!autoAdvance} title="Cue the next song when one ends" onChange=${(on) => run(setlistCommands.autoAdvance(on), { autoAdvance: on })} /></label>
-      <label class="auto-advance"><span>Count-in</span>
-        <${Switch} on=${!!countIn} title="Count each song in with the metronome" onChange=${(on) => run(setlistCommands.countIn(on), { countIn: on })} /></label>
-      <button class="btn big" onClick=${() => setEditing(true)}><${Icon} name="list" size=${18} />Edit</button>
-      <${TunerButton} client=${client} status=${status} label="Tuner" />
-      <${StatusPill} status=${status} />
-      <${FullscreenButton} />
+      ${!compact && settings}
+      ${!compact && edit}
+      <${TunerButton} client=${client} status=${status} label=${compact ? null : "Tuner"} />
+      <${StatusPill} status=${status} compact=${compact} />
+      ${compact ? html`<${IconButton} icon="menu" title="More" cls="round" size=${22} onClick=${() => setMenu(true)} />` : html`<${FullscreenButton} />`}
     </header>
+    ${menu && html`<${Modal} title="Stage" cls="stage-menu" onClose=${() => setMenu(false)}>
+      ${phone && bandSwitch}
+      ${settings}
+      ${edit}
+      <${FullscreenButton} label=${true} />
+    </${Modal}>`}
     <main class="setlist-main">
       <section class="now">
         <div class=${`label ${counting ? "counting" : ""}`}>${counting ? `Count-in ${counting}` : playing ? "Now playing" : "Cued"}</div>

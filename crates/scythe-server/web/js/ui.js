@@ -54,7 +54,22 @@ const ICONS = {
 // Full screen for a stage tablet or phone: the browser's bars out of the way. A page served over
 // plain http cannot be installed as an app (that needs https), but it can go full screen. Hidden
 // where the browser cannot, or when the page already runs as an installed app.
-export function FullscreenButton() {
+// Whether the media query `query` matches, following changes such as turning a tablet.
+export function useMedia(query) {
+  const list = useRef(globalThis.matchMedia?.(query));
+  const [matches, setMatches] = useState(!!list.current?.matches);
+  useEffect(() => {
+    const m = list.current;
+    if (!m) return;
+    const sync = () => setMatches(m.matches);
+    m.addEventListener("change", sync);
+    return () => m.removeEventListener("change", sync);
+  }, []);
+  return matches;
+}
+
+// Full screen on and off: a round icon, or a big labelled button with `label`.
+export function FullscreenButton({ label = false }) {
   const [on, setOn] = useState(!!document.fullscreenElement);
   useEffect(() => {
     const sync = () => setOn(!!document.fullscreenElement);
@@ -64,7 +79,9 @@ export function FullscreenButton() {
   const standalone = globalThis.matchMedia?.("(display-mode: standalone), (display-mode: fullscreen)").matches;
   if (!document.fullscreenEnabled || standalone) return null;
   const toggle = () => (on ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => {});
-  return html`<${IconButton} icon=${on ? "shrink" : "expand"} title=${on ? "Leave full screen" : "Full screen"} cls="round" size=${22} onClick=${toggle} />`;
+  const title = on ? "Leave full screen" : "Full screen";
+  if (label) return html`<button type="button" class="btn big" onClick=${toggle}><${Icon} name=${on ? "shrink" : "expand"} size=${18} />${title}</button>`;
+  return html`<${IconButton} icon=${on ? "shrink" : "expand"} title=${title} cls="round" size=${22} onClick=${toggle} />`;
 }
 
 export function Icon({ name, size = 18, cls = "" }) {

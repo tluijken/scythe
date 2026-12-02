@@ -363,7 +363,8 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
 .monitor-page { max-width: 640px; margin: 0 auto; min-height: 100%; padding: max(12px, env(safe-area-inset-top)) 14px max(24px, env(safe-area-inset-bottom));
   display: flex; flex-direction: column; gap: 14px; }
 .monitor-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.mix-title { display: flex; align-items: center; gap: 10px; font-size: 24px; font-weight: 600; min-height: 48px; padding: 0 14px 0 4px; border-radius: 999px; min-width: 0; }
+.mix-title { display: flex; align-items: center; gap: 10px; font-size: 24px; font-weight: 600; min-height: 48px; padding: 0 14px 0 4px; border-radius: 999px; min-width: 0; overflow-wrap: anywhere; text-align: left; }
+@media (max-width: 480px) { .mix-title { font-size: 20px; } }
 .mix-title .dot { width: 14px; height: 14px; }
 button.mix-title:active { background: var(--raised); }
 .mix-meter { padding: 10px 14px; background: var(--panel); border-radius: 14px; gap: 4px; }
@@ -451,7 +452,22 @@ button.mix-title:active { background: var(--raised); }
   .setlist-main { grid-template-columns: minmax(0, 1fr); }
   .songs { max-height: none; }
   .big-btn { height: 96px; }
+  .setlist-switch { min-width: 0; flex: 0 1 auto; }
+  .setlist-head .icon-btn.round { width: 48px; height: 48px; flex: none; background: var(--raised-hi); }
 }
+/* A phone: the setlist, the tuner and the menu; the band switch moves into the menu. */
+@media (max-width: 560px) {
+  .setlist-page { gap: 12px; padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); padding-top: max(12px, env(safe-area-inset-top)); }
+  .setlist-head { gap: 8px; }
+  .setlist-switch { font-size: 17px; padding-left: 16px; }
+  .setlist-name { font-size: 18px; }
+  .now { padding: 20px 18px; border-radius: 20px; }
+  .big-controls { gap: 10px; }
+}
+.stage-menu .modal-body { gap: 10px; }
+.stage-menu .auto-advance { justify-content: space-between; min-height: 48px; padding: 0 4px; color: var(--text); font-size: 16px; }
+.stage-menu .btn.big, .stage-menu .live-switch { width: 100%; max-width: none; }
+.stage-menu .live-switch { justify-content: space-between; background: var(--raised); }
 
 /* Tuner: read at arm's length on a dark stage */
 .monitor-head .mix-title { margin-right: auto; }
