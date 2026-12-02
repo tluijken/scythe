@@ -10,9 +10,10 @@
 //! beat (the first of the interval higher).
 //!
 //! Each remote channel has a volume, a pan and a mute, kept for the session only (REAPER
-//! stores none of them). The pan is a balance, as in the NINJAM client ReaNINJAM is built on:
-//! the far side falls linearly to silence and the near side stays at unity, which is
-//! `PanLaw` at 0 dB with the linear taper rather than the hybrid one tracks default to.
+//! stores none of them). The pan is a balance, as measured from REAPER 7.73's ReaNINJAM
+//! (`ninjam_pan_ref`): the far side falls linearly to silence and the near side stays at unity,
+//! which is `PanLaw` at 0 dB with the linear taper rather than the hybrid one tracks default to.
+//! A stereo channel keeps its sides apart: left plays only on the left, right on the right.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -495,6 +496,15 @@ mod tests {
         assert_eq!(mix(-0.25, false), [g, 0.375]);
         assert_eq!(mix(0.3, true), [0.0, 0.0]);
         assert_eq!(ChannelMix::default().gains(), [NEW_CHANNEL_GAIN; 2]);
+        // The far side relative to centre in REAPER's ReaNINJAM, at the pans its window showed.
+        for (pan, far) in
+            [(0.30, 0.6998), (0.62, 0.380), (0.98, 0.0197), (-0.28, 0.7198), (-0.52, 0.480), (-0.80, 0.1997)]
+        {
+            let [l, r] = ChannelMix { gain: 1.0, pan, mute: false }.gains();
+            let (near, got) = if pan > 0.0 { (r, l) } else { (l, r) };
+            assert_eq!(near, 1.0, "pan {pan}");
+            assert!((got - far).abs() < 2e-3, "pan {pan}: {got} vs REAPER's {far}");
+        }
 
         let mut fx = Ninjam::new(&MARKERS, 48000, false);
         fx.set_channel_pan("x@10.0.0.2", 0, -2.0);

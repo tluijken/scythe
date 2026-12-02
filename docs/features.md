@@ -288,7 +288,7 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   anonymous login, connect and disconnect with the server's answer, the tempo, interval and
   beat with the metronome, and the other players' channels with a volume (-12 dB for a new
   one, as REAPER), a pan and a mute each, applied on the audio thread from gains worked out
-  when set (the pan is the NINJAM client's balance: the far side falls linearly, the near side
+  when set (the pan is a balance, as measured from ReaNINJAM: the far side falls linearly, the near side
   stays at unity; none of it is saved, as in REAPER); ScyCast's server, port, password,
   stream name, genre, URL, title, bitrate, sample rate and channels with the broadcast switch,
   its connection and the bytes sent. Passwords stay hidden until shown. What the editors change is saved in REAPER's state

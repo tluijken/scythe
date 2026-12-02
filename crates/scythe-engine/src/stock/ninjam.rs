@@ -917,10 +917,15 @@ pub mod server {
                 text(&mut begin, BOT);
                 let wants = move |o: &Client| o.masks.get(BOT).is_some_and(|m| m & (1 << index) != 0);
                 outgoing.push((None, Box::new(wants), kind::DOWNLOAD_BEGIN, begin));
-                let mut write = guid.to_vec();
-                write.push(1);
-                write.extend(data);
-                outgoing.push((None, Box::new(wants), kind::DOWNLOAD_WRITE, write));
+                // In pieces as clients upload them: REAPER's ReaNINJAM drops the connection on
+                // a message holding a whole interval.
+                let mut pieces = data.chunks(WRITE_CHUNK).peekable();
+                while let Some(piece) = pieces.next() {
+                    let mut write = guid.to_vec();
+                    write.push(pieces.peek().is_none() as u8);
+                    write.extend_from_slice(piece);
+                    outgoing.push((None, Box::new(wants), kind::DOWNLOAD_WRITE, write));
+                }
             }
             for (only, wants, k, m) in outgoing {
                 if k == 0xff {
