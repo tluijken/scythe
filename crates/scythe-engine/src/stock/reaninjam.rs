@@ -8,6 +8,11 @@
 //! audio is the local channel: it is heard as it is and uploaded an interval at a time, while
 //! the other users' channels play one interval later over it, with a metronome click on every
 //! beat (the first of the interval higher).
+//!
+//! Each remote channel has a volume, a pan and a mute, kept for the session only (REAPER
+//! stores none of them). The pan is a balance, as in the NINJAM client ReaNINJAM is built on:
+//! the far side falls linearly to silence and the near side stays at unity, which is
+//! `PanLaw` at 0 dB with the linear taper rather than the hybrid one tracks default to.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -25,8 +30,45 @@ const RING_SECONDS: usize = 8;
 const CLICK_SECONDS: f64 = 0.01;
 /// REAPER gives a remote channel it has not heard before -12 dB.
 pub const NEW_CHANNEL_GAIN: f32 = 0.251_188_64;
-/// Remote channels whose volume was set.
+/// Remote channels whose mix was set.
 const GAINS: usize = 256;
+
+/// How a remote channel is mixed in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChannelMix {
+    /// Linear volume.
+    pub gain: f32,
+    /// -1 (left) to 1 (right).
+    pub pan: f32,
+    pub mute: bool,
+}
+
+impl Default for ChannelMix {
+    fn default() -> Self {
+        Self { gain: NEW_CHANNEL_GAIN, pan: 0.0, mute: false }
+    }
+}
+
+impl ChannelMix {
+    /// The gains of the left and right channel.
+    pub fn gains(&self) -> [f32; 2] {
+        if self.mute {
+            return [0.0; 2];
+        }
+        let law = scythe_core::units::PanLaw { law: 1.0, taper: scythe_core::units::PanTaper::Linear };
+        let (l, r) = law.gains(self.pan as f64);
+        [self.gain * l as f32, self.gain * r as f32]
+    }
+}
+
+/// A remote channel's mix and the gains it gives, worked out when set so the audio thread
+/// only looks them up.
+#[derive(Clone, Copy)]
+struct Remote {
+    key: u64,
+    mix: ChannelMix,
+    gains: [f32; 2],
+}
 
 /// Parameter ids (REAPER lists none of its own).
 pub const METRONOME: u32 = 10;
@@ -93,8 +135,9 @@ pub struct Ninjam {
     /// Gains of the metronome and of the remote channels.
     pub metronome: f32,
     pub remote: f32,
-    /// Volumes set for remote channels, by [`channel_key`]; others play at [`NEW_CHANNEL_GAIN`].
-    gains: Vec<(u64, f32)>,
+    /// Mixes set for remote channels, by [`channel_key`]; others play centred at
+    /// [`NEW_CHANNEL_GAIN`].
+    mixes: Vec<Remote>,
     login: Option<Login>,
 }
 
@@ -108,7 +151,7 @@ impl Ninjam {
             channel_name: "default channel".into(),
             metronome: 0.5,
             remote: 1.0,
-            gains: Vec::with_capacity(GAINS),
+            mixes: Vec::with_capacity(GAINS),
             login: None,
         }
     }
@@ -153,23 +196,44 @@ impl Ninjam {
         self.login.as_ref()
     }
 
+    /// How remote channel `index` of `user` is mixed in.
+    pub fn channel_mix(&self, user: &str, index: u8) -> ChannelMix {
+        let key = channel_key(user, index);
+        self.mixes.iter().find(|m| m.key == key).map_or_else(ChannelMix::default, |m| m.mix)
+    }
+
     /// The linear volume remote channel `index` of `user` plays at.
     pub fn channel_gain(&self, user: &str, index: u8) -> f32 {
-        self.gain_of(channel_key(user, index))
+        self.channel_mix(user, index).gain
     }
 
-    fn gain_of(&self, key: u64) -> f32 {
-        self.gains.iter().find(|g| g.0 == key).map_or(NEW_CHANNEL_GAIN, |g| g.1)
+    fn gains_of(&self, key: u64) -> [f32; 2] {
+        const NEW: [f32; 2] = [NEW_CHANNEL_GAIN; 2];
+        self.mixes.iter().find(|m| m.key == key).map_or(NEW, |m| m.gains)
     }
 
-    /// Sets a remote channel's volume; not for the audio thread.
-    pub fn set_channel_gain(&mut self, user: &str, index: u8, gain: f32) {
+    /// Sets how a remote channel is mixed in; it never allocates (beyond [`GAINS`] channels
+    /// the rest keep the default).
+    pub fn set_channel_mix(&mut self, user: &str, index: u8, mix: ChannelMix) {
         let key = channel_key(user, index);
-        match self.gains.iter().position(|g| g.0 == key) {
-            Some(i) => self.gains[i].1 = gain,
-            None if self.gains.len() < GAINS => self.gains.push((key, gain)),
+        let remote = Remote { key, mix, gains: mix.gains() };
+        match self.mixes.iter().position(|m| m.key == key) {
+            Some(i) => self.mixes[i] = remote,
+            None if self.mixes.len() < GAINS => self.mixes.push(remote),
             None => {}
         }
+    }
+
+    pub fn set_channel_gain(&mut self, user: &str, index: u8, gain: f32) {
+        self.set_channel_mix(user, index, ChannelMix { gain, ..self.channel_mix(user, index) });
+    }
+
+    pub fn set_channel_pan(&mut self, user: &str, index: u8, pan: f32) {
+        self.set_channel_mix(user, index, ChannelMix { pan: pan.clamp(-1.0, 1.0), ..self.channel_mix(user, index) });
+    }
+
+    pub fn set_channel_mute(&mut self, user: &str, index: u8, mute: bool) {
+        self.set_channel_mix(user, index, ChannelMix { mute, ..self.channel_mix(user, index) });
     }
 
     pub fn status(&self) -> Status {
@@ -270,12 +334,15 @@ impl Effect for Ninjam {
             }
             for interval in &link.playing {
                 let Some(data) = interval.data.get() else { continue };
-                let gain = self.gain_of(interval.key) * self.remote;
+                let [gl, gr] = self.gains_of(interval.key).map(|g| g * self.remote);
+                if gl == 0.0 && gr == 0.0 {
+                    continue;
+                }
                 for (k, (l, r)) in left[range.clone()].iter_mut().zip(&mut right[range.clone()]).enumerate() {
                     let at = 2 * (link.pos + k);
                     if let Some(s) = data.get(at..at + 2) {
-                        *l += s[0] * gain;
-                        *r += s[1] * gain;
+                        *l += s[0] * gl;
+                        *r += s[1] * gr;
                     }
                 }
             }
@@ -415,5 +482,67 @@ mod tests {
             let want = 0.4 * (k as f32 * 0.03).sin();
             assert!((l - want).abs() < 0.03 && (r + want).abs() < 0.03, "frame {k}: {l} {r} vs {want}");
         }
+    }
+
+    #[test]
+    fn a_channel_mix_is_a_balance_pan_and_a_mute() {
+        let g = 0.5;
+        let mix = |pan: f32, mute: bool| ChannelMix { gain: g, pan, mute }.gains();
+        assert_eq!(mix(0.0, false), [g, g], "centred plays both sides at the volume");
+        assert_eq!(mix(-1.0, false), [g, 0.0]);
+        assert_eq!(mix(1.0, false), [0.0, g]);
+        assert_eq!(mix(0.5, false), [0.25, g], "the far side falls linearly");
+        assert_eq!(mix(-0.25, false), [g, 0.375]);
+        assert_eq!(mix(0.3, true), [0.0, 0.0]);
+        assert_eq!(ChannelMix::default().gains(), [NEW_CHANNEL_GAIN; 2]);
+
+        let mut fx = Ninjam::new(&MARKERS, 48000, false);
+        fx.set_channel_pan("x@10.0.0.2", 0, -2.0);
+        fx.set_channel_mute("x@10.0.0.2", 0, true);
+        fx.set_channel_gain("x@10.0.0.2", 0, 0.7);
+        assert_eq!(fx.channel_mix("x@10.0.0.2", 0), ChannelMix { gain: 0.7, pan: -1.0, mute: true });
+        assert_eq!(fx.channel_mix("x@10.0.0.2", 1), ChannelMix::default());
+        assert_eq!(fx.save_state().unwrap(), MARKERS, "REAPER keeps no channel mix");
+        let capacity = fx.mixes.capacity();
+        for i in 0..(GAINS + 10) {
+            fx.set_channel_mute(&format!("u{i}"), 0, true);
+        }
+        assert_eq!(fx.mixes.capacity(), capacity, "setting a mix never allocates");
+    }
+
+    /// The pan and mute of a remote channel apply to what plays from the next block on.
+    #[test]
+    fn a_remote_channel_plays_panned_and_muted() {
+        let rate = 48000;
+        let server = Server::start(Config { bpm: 240, bpi: 4, ..Default::default() }, 0).unwrap();
+        let mut fx = Ninjam::new(&MARKERS, rate, true);
+        fx.metronome = 0.0;
+        fx.set_channel_mix(BOT, 0, ChannelMix { gain: 1.0, pan: 0.5, mute: false });
+        let login = Login { host: server.addr.to_string(), user: "me".into(), anonymous: true, ..Default::default() };
+        fx.connect(login).unwrap();
+        wait("the login", || matches!(fx.status(), Status::Connected(_)) && fx.tempo() == (240, 4));
+        let tone: Vec<f32> =
+            (0..rate as usize).flat_map(|i| [0.4 * (i as f32 * 0.03).sin(), -0.4 * (i as f32 * 0.03).sin()]).collect();
+        server.inject(0, ninjam::encode(&tone, 2, rate, 8.0).unwrap());
+        wait("the subscription", || server.log.lock().unwrap().masks.iter().any(|m| m.1 == BOT));
+        server.inject(0, ninjam::encode(&tone, 2, rate, 8.0).unwrap());
+        std::thread::sleep(Duration::from_millis(500));
+        let run = |fx: &mut Ninjam, frames: usize| {
+            let mut out = Vec::new();
+            for _ in 0..frames / 480 {
+                let (mut l, mut r) = (vec![0.0f32; 480], vec![0.0f32; 480]);
+                fx.process(&mut l, &mut r, &context());
+                out.extend(l.into_iter().zip(r));
+            }
+            out
+        };
+        let panned = run(&mut fx, rate as usize);
+        for (k, &(l, r)) in panned.iter().enumerate().skip(2000).step_by(97) {
+            let want = 0.4 * (k as f32 * 0.03).sin();
+            assert!((l - 0.5 * want).abs() < 0.03 && (r + want).abs() < 0.03, "frame {k}: {l} {r} vs {want}");
+        }
+        fx.set_channel_mute(BOT, 0, true);
+        let muted = run(&mut fx, rate as usize);
+        assert!(muted.iter().all(|&(l, r)| l == 0.0 && r == 0.0), "a muted channel is silent");
     }
 }

@@ -1,14 +1,16 @@
 //! The editors of ScyStream, ScyCast, ScyNINJAM and ScyTune: typed settings and switches land
-//! in REAPER's state and undo, and a NINJAM login reaches the effect. The plugin browser adds
-//! every stock emulation.
+//! in REAPER's state and undo, a NINJAM login reaches the effect, and the remote channels of a
+//! session on a local test server are muted and panned. The plugin browser adds every stock
+//! emulation.
 
 use egui::accesskit::Role;
 use egui::{Key, Modifiers};
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use scythe_engine::builtin::{stock_slot, stock_state};
 use scythe_engine::fx::FxOwner;
-use scythe_engine::stock::ninjam::{Login, Status};
-use scythe_engine::stock::reaninjam::Ninjam;
+use scythe_engine::stock::ninjam::server::{BOT, Config, Server};
+use scythe_engine::stock::ninjam::{self, Login, Status};
+use scythe_engine::stock::reaninjam::{ChannelMix, NEW_CHANNEL_GAIN, Ninjam};
 use scythe_engine::stock::{reacast, reastream, reatune};
 
 use super::TestApp;
@@ -26,6 +28,16 @@ fn open(t: &mut TestApp, name: &str, state: &[u8]) -> usize {
     crate::ui::fx_editor::toggle(t.app(), Some(drums), index);
     t.frames(3);
     index
+}
+
+fn is_mute(n: &egui_kittest::Node<'_>) -> bool {
+    n.accesskit_node().label().is_some_and(|l| l.starts_with("Mute "))
+}
+
+/// Where the pan field of the remote channel with mute switch `mute` is: just right of it.
+fn pan_field(t: &TestApp, mute: &str) -> egui::Rect {
+    let m = t.h.get_by_role_and_label(Role::CheckBox, mute).rect();
+    egui::Rect::from_min_size(egui::pos2(m.right() + 8.0, m.top()), egui::vec2(92.0, m.height()))
 }
 
 fn close(t: &mut TestApp, index: usize) {
@@ -105,6 +117,34 @@ fn network_and_tuner_editors_change_their_effects() {
     let want = Login { host: "127.0.0.1:1".into(), user: "drums".into(), anonymous: true, ..Default::default() };
     assert_eq!(login, Some(want), "the typed login reached the effect");
     assert_eq!(state(&t, ninjam), markers, "REAPER keeps no login in the project");
+
+    let server = Server::start(Config { bpm: 120, bpi: 8, ..Default::default() }, 0).unwrap();
+    let tone: Vec<f32> = (0..4800).flat_map(|i| [0.1 * (i as f32 * 0.05).sin(); 2]).collect();
+    server.inject(0, ninjam::encode(&tone, 2, 48000, 4.0).unwrap());
+    let mut keys = Ninjam::new(&markers, 48000, true);
+    keys.channel_name = "piano".into();
+    let login = Login { host: server.addr.to_string(), user: "keys".into(), anonymous: true, ..Default::default() };
+    keys.connect(login).unwrap();
+    type_into(&mut t, "Server", &server.addr.to_string());
+    t.click("Connect");
+    t.until("two remote channels", 20.0, |t| t.h.query_all_by_role(Role::CheckBox).filter(is_mute).count() == 2);
+    t.click_role(Role::CheckBox, "Mute bot \u{b7} bot");
+    let pan = pan_field(&t, "Mute keys \u{b7} piano");
+    t.drag(pan.center(), pan.center() - egui::vec2(60.0, 0.0));
+    let mix = |user: &str| {
+        let user = user.to_owned();
+        inst.with(move |e| {
+            let n = e.as_any_mut()?.downcast_mut::<Ninjam>()?;
+            let found = n.session()?.channels.lock().ok()?.iter().find(|c| c.user.starts_with(&user))?.clone();
+            Some(n.channel_mix(&found.user, found.index))
+        })
+        .flatten()
+    };
+    assert_eq!(mix(BOT), Some(ChannelMix { gain: NEW_CHANNEL_GAIN, pan: 0.0, mute: true }));
+    let keys_mix = mix("keys@").unwrap();
+    assert_eq!((keys_mix.gain, keys_mix.mute), (NEW_CHANNEL_GAIN, false));
+    assert!((-0.6..=-0.3).contains(&keys_mix.pan), "dragging left pans left: {}", keys_mix.pan);
+    assert_eq!(state(&t, ninjam), markers, "REAPER keeps no channel mix in the project");
     close(&mut t, ninjam);
 
     let fresh: Vec<u8> = reatune::DEFAULTS.iter().flat_map(|w| w.to_le_bytes()).collect();

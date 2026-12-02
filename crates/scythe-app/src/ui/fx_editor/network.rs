@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Ui, pos2, vec2};
 use scythe_engine::stock::ninjam::{Login, RemoteChannel, Status as NinjamStatus, channel_key};
 use scythe_engine::stock::reacast::{self, BITRATES, Cast, RATES, Status as CastStatus};
-use scythe_engine::stock::reaninjam::{self, Ninjam};
+use scythe_engine::stock::reaninjam::{self, ChannelMix, Ninjam};
 use scythe_engine::stock::reastream::{self, Stream};
 
 use super::model::amp_db;
@@ -33,6 +33,8 @@ const CAST_NAME: u64 = 23;
 const CAST_GENRE: u64 = 24;
 const CAST_URL: u64 = 25;
 const CAST_TITLE: u64 = 26;
+/// Tells a remote channel's pan field from its volume field, both keyed by the channel.
+const PAN_KEY: u64 = 1 << 63;
 
 /// `s` cut to at most `max` bytes on a character boundary, as REAPER's fixed-size strings
 /// hold it.
@@ -390,28 +392,51 @@ fn db_gain(db: f64) -> f32 {
     if db <= -59.9 { 0.0 } else { 10f64.powf(db.min(12.0) / 20.0) as f32 }
 }
 
+/// An M pill, lit while muted; returns whether it was clicked.
+fn mute_button(ui: &mut Ui, rect: Rect, muted: bool, label: &str) -> bool {
+    let resp = ui.allocate_rect(rect, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, muted, label));
+    let (bg, fg) = if muted { (theme::YELLOW, BG) } else { (BG, TEXT_MID) };
+    let bg = if resp.hovered() && !muted { theme::RAISED_HI } else { bg };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, "M", theme::semibold(11.0), fg);
+    resp.on_hover_text(label).clicked()
+}
+
 fn remote_channels(cx: &mut Ctx, ui: &mut Ui, rect: Rect, list: &[RemoteChannel], connected: bool) {
     if list.is_empty() {
         let text = if connected { "No one else is playing yet" } else { "Connect to hear the other players" };
         ui.painter().text(rect.left_top() + vec2(0.0, 8.0), Align2::LEFT_CENTER, text, theme::regular(12.0), TEXT_DIM);
         return;
     }
-    let gains: Vec<f32> =
-        cx.read(|n: &mut Ninjam| list.iter().map(|c| n.channel_gain(&c.user, c.index)).collect()).unwrap_or_default();
+    let mixes: Vec<ChannelMix> =
+        cx.read(|n: &mut Ninjam| list.iter().map(|c| n.channel_mix(&c.user, c.index)).collect()).unwrap_or_default();
     let fits = ((rect.height() + 4.0) / 30.0).floor().max(1.0) as usize;
     let shown = if list.len() > fits { fits - 1 } else { list.len() };
-    for (k, (c, &gain)) in list.iter().zip(&gains).take(shown).enumerate() {
+    for (k, (c, mix)) in list.iter().zip(&mixes).take(shown).enumerate() {
         let r = Rect::from_min_size(pos2(rect.left(), rect.top() + k as f32 * 30.0), vec2(rect.width(), 26.0));
-        let (name, field) = split_left(r, r.width() - 180.0, 8.0);
+        let (name, controls) = split_left(r, r.width() - 304.0, 8.0);
+        let (mute, controls) = split_left(controls, 28.0, 8.0);
+        let (pan, volume) = split_left(controls, 92.0, 8.0);
         let user = c.user.split('@').next().unwrap_or(&c.user);
         let label = if c.name.is_empty() { user.to_owned() } else { format!("{user} · {}", c.name) };
-        let label = widgets::truncate(ui, &label, &theme::regular(12.0), name.width());
-        let color = if c.active { TEXT } else { TEXT_DIM };
-        ui.painter().text(name.left_center(), Align2::LEFT_CENTER, label, theme::regular(12.0), color);
-        let db = gain_db(gain);
-        let text = if gain <= 0.0 { "-inf dB".to_owned() } else { format!("{db:+.1} dB") };
-        let f = Field { key: channel_key(&c.user, c.index), value: db, min: -60.0, max: 12.0, log: false, text };
-        if let Some(v) = field_box(cx, ui, field, &f, "Volume").value {
+        let shown = widgets::truncate(ui, &label, &theme::regular(12.0), name.width());
+        let color = if c.active && !mix.mute { TEXT } else { TEXT_DIM };
+        ui.painter().text(name.left_center(), Align2::LEFT_CENTER, shown, theme::regular(12.0), color);
+        if mute_button(ui, mute, mix.mute, &format!("Mute {label}")) {
+            cx.act(|n: &mut Ninjam| n.set_channel_mute(&c.user, c.index, !mix.mute));
+        }
+        let key = channel_key(&c.user, c.index);
+        let percent = (mix.pan as f64 * 100.0).round();
+        let text = scythe_core::units::format_pan(percent / 100.0);
+        let f = Field { key: key ^ PAN_KEY, value: percent, min: -100.0, max: 100.0, log: false, text };
+        if let Some(v) = field_box(cx, ui, pan, &f, "Pan").value {
+            cx.act(|n: &mut Ninjam| n.set_channel_pan(&c.user, c.index, (v / 100.0) as f32));
+        }
+        let db = gain_db(mix.gain);
+        let text = if mix.gain <= 0.0 { "-inf dB".to_owned() } else { format!("{db:+.1} dB") };
+        let f = Field { key, value: db, min: -60.0, max: 12.0, log: false, text };
+        if let Some(v) = field_box(cx, ui, volume, &f, "Volume").value {
             cx.act(|n: &mut Ninjam| n.set_channel_gain(&c.user, c.index, db_gain(v)));
         }
     }
@@ -693,6 +718,8 @@ pub(super) mod tests {
         let result = with_cx(&mut app, &mut ed, |cx| {
             cx.read(|n: &mut Ninjam| {
                 n.set_channel_gain("you@1.2.3.4", 0, db_gain(-3.0));
+                n.set_channel_pan("you@1.2.3.4", 0, -0.4);
+                n.set_channel_mute("you@1.2.3.4", 0, true);
                 n.connect(login.clone())
             })
         });
@@ -705,8 +732,9 @@ pub(super) mod tests {
             assert!(std::time::Instant::now() < end, "the refused connection was not reported");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let gain = with_cx(&mut app, &mut ed, |cx| cx.read(|n: &mut Ninjam| n.channel_gain("you@1.2.3.4", 0)));
-        assert!((gain_db(gain.unwrap()) + 3.0).abs() < 1e-4);
+        let mix = with_cx(&mut app, &mut ed, |cx| cx.read(|n: &mut Ninjam| n.channel_mix("you@1.2.3.4", 0))).unwrap();
+        assert!((gain_db(mix.gain) + 3.0).abs() < 1e-4);
+        assert_eq!((mix.pan, mix.mute), (-0.4, true), "the mix outlives a failed connection");
         assert_eq!(saved(&app), markers, "REAPER keeps no login in the project");
         assert_eq!(gain_db(reaninjam::NEW_CHANNEL_GAIN).round(), -12.0);
         assert_eq!(db_gain(-60.0), 0.0);

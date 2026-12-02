@@ -111,6 +111,17 @@ pub fn parse_value(text: &str, shown: &str) -> Option<f64> {
         return Some(if t.starts_with('-') { -150.0 } else { f64::INFINITY });
     }
     let shown = shown.to_lowercase();
+    if is_pan(&shown) {
+        if t == "c" {
+            return Some(0.0);
+        }
+        if let Some(v) = t.strip_prefix('l').and_then(|d| d.trim().parse::<f64>().ok()) {
+            return Some(-v);
+        }
+        if let Some(v) = t.strip_prefix('r').and_then(|d| d.trim().parse::<f64>().ok()) {
+            return Some(v);
+        }
+    }
     let number_end = t
         .char_indices()
         .find(|&(i, c)| !(c.is_ascii_digit() || c == '.' || (i == 0 && (c == '-' || c == '+'))))
@@ -126,6 +137,11 @@ pub fn parse_value(text: &str, shown: &str) -> Option<f64> {
         _ => return None,
     }
     v.is_finite().then_some(v)
+}
+
+/// Whether `shown` (lower case) is a pan as `format_pan` writes it: `c`, `l30`, `r100`.
+fn is_pan(shown: &str) -> bool {
+    shown == "c" || shown.strip_prefix(['l', 'r']).is_some_and(|d| !d.is_empty() && d.parse::<u32>().is_ok())
 }
 
 /// The last levels of a meter, for a history graph: one per frame, oldest dropped.
@@ -297,6 +313,11 @@ mod tests {
         assert_eq!(parse_value("abc", "1 Hz"), None);
         assert_eq!(parse_value("4 apples", "1 Hz"), None);
         assert_eq!(parse_value("", "1 Hz"), None);
+        assert_eq!(parse_value("L30", "C"), Some(-30.0));
+        assert_eq!(parse_value("r 12.5", "L100"), Some(12.5));
+        assert_eq!(parse_value("c", "R4"), Some(0.0));
+        assert_eq!(parse_value("-20", "R4"), Some(-20.0));
+        assert_eq!(parse_value("l3", "1 Hz"), None);
     }
 
     #[test]
