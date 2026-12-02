@@ -124,7 +124,10 @@ const VOICE_FRESH: Fresh = Fresh {
 const XCOMP_DEFAULT: &str = "OAAAAAQAAAAAAAAAAABpQAAAAAAAAPA/AAAAAAAA8D8AAAAAAAAAQAAAAAAAAAAADwAAAJYAAAAFAAAAEQAAAAAAAAAAQI9AAAAAAAAA8D8AAAAAAADwPwAAAAAAAABAAAAAAAAAAAAPAAAAlgAAAAUAAAARAAAAAAAAAACIs0AAAAAAAADwPwAAAAAAAPA/AAAAAAAAAEAAAAAAAAAAAA8AAACWAAAABQAAABEAAAAAAAAAAHDXQAAAAAAAAPA/AAAAAAAA8D8AAAAAAAAAQAAAAAAAAAAADwAAAJYAAAAFAAAAEQAAAAEAAAABAAAAAAAAAAAA8D8AAAAAAAAAAAAAAAAAAAAAAgAAAA==";
 
 impl Builtin {
+    /// In the plugin browser's order: Scythe's own first, so the long list of stock effects
+    /// does not push it out of view.
     pub const ALL: [Builtin; 22] = [
+        Self::ScytheEq,
         Self::Eq,
         Self::Gate,
         Self::Compressor,
@@ -146,7 +149,6 @@ impl Builtin {
         Self::NetworkStream,
         Self::Ninjam,
         Self::Shoutcast,
-        Self::ScytheEq,
     ];
 
     pub fn label(self) -> &'static str {

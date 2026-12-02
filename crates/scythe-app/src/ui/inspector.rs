@@ -647,6 +647,29 @@ fn fx_tab(app: &mut ScytheApp, ui: &mut Ui, painter: &egui::Painter, inner: Rect
             }
             *y += 36.0;
         }
+        let r = Rect::from_min_size(pos2(inner.left(), *y), vec2(inner.width(), 32.0));
+        let resp = ui.allocate_rect(r, Sense::click());
+        resp.widget_info(|| widgets::button_info(ui, "Neural Amp Modeler"));
+        painter.rect_filled(r, CornerRadius::same(10), if resp.hovered() { RAISED_HI } else { RAISED });
+        painter.text(
+            r.left_center() + vec2(12.0, 0.0),
+            Align2::LEFT_CENTER,
+            "Neural Amp Modeler",
+            theme::regular(12.0),
+            TEXT,
+        );
+        painter.text(
+            r.right_center() - vec2(12.0, 0.0),
+            Align2::RIGHT_CENTER,
+            "built in",
+            theme::regular(11.0),
+            TEXT_DIM,
+        );
+        if resp.clicked() {
+            app.add_nam_slot(track_id);
+            app.view.plugin_browser = false;
+        }
+        *y += 36.0;
         for builtin in scythe_engine::builtin::Builtin::ALL {
             let r = Rect::from_min_size(pos2(inner.left(), *y), vec2(inner.width(), 32.0));
             let resp = ui.allocate_rect(r, Sense::click());
@@ -672,29 +695,6 @@ fn fx_tab(app: &mut ScytheApp, ui: &mut Ui, painter: &egui::Painter, inner: Rect
             }
             *y += 36.0;
         }
-        let r = Rect::from_min_size(pos2(inner.left(), *y), vec2(inner.width(), 32.0));
-        let resp = ui.allocate_rect(r, Sense::click());
-        resp.widget_info(|| widgets::button_info(ui, "Neural Amp Modeler"));
-        painter.rect_filled(r, CornerRadius::same(10), if resp.hovered() { RAISED_HI } else { RAISED });
-        painter.text(
-            r.left_center() + vec2(12.0, 0.0),
-            Align2::LEFT_CENTER,
-            "Neural Amp Modeler",
-            theme::regular(12.0),
-            TEXT,
-        );
-        painter.text(
-            r.right_center() - vec2(12.0, 0.0),
-            Align2::RIGHT_CENTER,
-            "built in",
-            theme::regular(11.0),
-            TEXT_DIM,
-        );
-        if resp.clicked() {
-            app.add_nam_slot(track_id);
-            app.view.plugin_browser = false;
-        }
-        *y += 36.0;
         if scanning.is_none() && plugins.is_empty() {
             painter.text(
                 pos2(inner.left() + 4.0, *y + 14.0),
