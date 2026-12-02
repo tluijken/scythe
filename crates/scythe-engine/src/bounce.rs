@@ -476,11 +476,12 @@ fn render_mix(
     if range.is_empty() {
         return Err(BounceError::EmptyRange);
     }
-    let build = || {
-        let mut fx = FxRegistry::new(sample_rate);
-        fx.project_dir = project.path.as_deref().and_then(Path::parent).map(Into::into);
-        RenderGraph::build(project, pool, &mut MeterRegistry::default(), &mut fx, sample_rate)
-    };
+    // One registry for both builds, so a rebuild keeps the effects (and the network
+    // connections a render's network effects open) rather than starting them again.
+    let mut fx = FxRegistry::new(sample_rate);
+    fx.project_dir = project.path.as_deref().and_then(Path::parent).map(Into::into);
+    fx.render = true;
+    let mut build = || RenderGraph::build(project, pool, &mut MeterRegistry::default(), &mut fx, sample_rate);
     let mut graph = build();
     let start = (range.start * sample_rate as f64).round() as i64;
     let total = (range.length() * sample_rate as f64).round() as i64;

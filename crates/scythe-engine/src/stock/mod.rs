@@ -36,6 +36,9 @@ pub struct StockContext<'a> {
     pub project_dir: Option<&'a Path>,
     /// The live engine's audio device, for hardware inserts; none in offline renders.
     pub hardware: Option<&'a std::sync::Arc<crate::hardware_io::HardwareIo>>,
+    /// An offline render's instance: network effects stream as in the live engine, as
+    /// REAPER's do during renders.
+    pub render: bool,
 }
 
 pub type Constructor = fn(&[u8], &StockContext) -> Result<Box<dyn Effect>, String>;
@@ -242,7 +245,14 @@ pub static PLUGINS: &[StockPlugin] = &[
         1920169074,
         "5653547273747272656173747265616D",
         "network stream",
-        |chunk, cx| boxed(reastream::Stream::new(chunk, cx.sample_rate, cx.hardware.is_some()), "ScyStream")
+        |chunk, cx| boxed(
+            if cx.render {
+                reastream::Stream::for_render(chunk, cx.sample_rate)
+            } else {
+                reastream::Stream::new(chunk, cx.sample_rate, cx.hardware.is_some())
+            },
+            "ScyStream"
+        )
     ),
     stock!(
         "ReaNINJAM",
@@ -260,7 +270,14 @@ pub static PLUGINS: &[StockPlugin] = &[
         1919246691,
         "56535472656163726561636173740000",
         "SHOUTcast stream",
-        |chunk, cx| boxed(reacast::Cast::new(chunk, cx.sample_rate, cx.hardware.is_some()), "ScyCast")
+        |chunk, cx| boxed(
+            if cx.render {
+                reacast::Cast::for_render(chunk, cx.sample_rate)
+            } else {
+                reacast::Cast::new(chunk, cx.sample_rate, cx.hardware.is_some())
+            },
+            "ScyCast"
+        )
     ),
     stock!(
         "ReaTune",

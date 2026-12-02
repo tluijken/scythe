@@ -64,7 +64,7 @@ fn reafir() -> Vec<u8> {
 
 #[test]
 fn reafir_gain_changes_neither_allocate_nor_free() {
-    let cx = StockContext { sample_rate: 48000, project_dir: None, hardware: None };
+    let cx = StockContext { sample_rate: 48000, project_dir: None, hardware: None, render: false };
     let ctx = ProcessContext {
         midi: None,
         midi_from: 0,

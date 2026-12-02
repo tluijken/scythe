@@ -106,7 +106,7 @@ fn watched_effects_publish_without_allocating() {
         ("ReaLimit", realimit()),
         ("ReaEQ", reaeq()),
     ];
-    let cx = StockContext { sample_rate: 48000, project_dir: None, hardware: None };
+    let cx = StockContext { sample_rate: 48000, project_dir: None, hardware: None, render: false };
     let ctx = ProcessContext {
         midi: None,
         midi_from: 0,
@@ -155,7 +155,7 @@ fn watched_effects_publish_without_allocating() {
 
 #[test]
 fn unwatched_effects_publish_nothing() {
-    let cx = StockContext { sample_rate: 48000, project_dir: None, hardware: None };
+    let cx = StockContext { sample_rate: 48000, project_dir: None, hardware: None, render: false };
     let mut comp = vec![0.0f32; 21];
     (comp[0], comp[1], comp[11]) = (0.1, 0.0303, 1.0);
     let inst = FxInstance::new((by_name("ReaComp").unwrap().create)(&marked(&comp), &cx).unwrap());

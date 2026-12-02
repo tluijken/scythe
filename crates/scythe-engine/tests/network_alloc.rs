@@ -147,3 +147,48 @@ fn reaninjam_plays_along_without_allocating() {
     });
     assert_eq!(allocations, 0);
 }
+
+/// A render's sender waits for room in its ring rather than dropping blocks, still without
+/// allocating: 300 blocks at render speed fill the ring more than once.
+#[test]
+fn a_rendering_reastream_sends_without_allocating() {
+    let target = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut c = Vec::new();
+    Settings {
+        send: true,
+        channels: 8,
+        enabled: true,
+        identifier: "alloc".into(),
+        host: target.local_addr().unwrap().to_string(),
+    }
+    .write(&mut c);
+    let mut tx = Stream::render_on_port(&c, 48000, 58_793).unwrap();
+    let mut bufs = vec![vec![0.1f32; 512]; 8];
+    let allocations = counted(|| {
+        for _ in 0..300 {
+            tx.process_pins(&mut bufs, 0..512, &context(None));
+        }
+    });
+    assert_eq!((allocations, tx.dropped()), (0, 0));
+}
+
+#[test]
+fn a_rendering_reacast_streams_without_allocating() {
+    let mut chunk = vec![0u8; reacast::STATE_LEN];
+    let mut s = reacast::Settings::parse(&chunk).unwrap();
+    s.gain = 1.0;
+    s.host = "127.0.0.1:1".into();
+    s.sample_rate = 44100;
+    s.channels = 2;
+    s.bitrate = 128;
+    s.broadcast = true;
+    s.write(&mut chunk);
+    let mut fx = Cast::for_render(&chunk, 48000).unwrap();
+    let (mut l, mut r) = (vec![0.1f32; 512], vec![0.2f32; 512]);
+    let allocations = counted(|| {
+        for _ in 0..500 {
+            fx.process(&mut l, &mut r, &context(None));
+        }
+    });
+    assert_eq!(allocations, 0);
+}

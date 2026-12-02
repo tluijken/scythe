@@ -320,9 +320,15 @@ measured.
   audio through): ReaVocode. Its output rings at the modulator's own frequencies rather than at
   fixed band centres (an all-pole filter fitted to the modulator shaping the carrier, linear in
   both levels, no latency), which a channel vocoder cannot reproduce.
-- Network stock plugins (ScyStream, ScyNINJAM, ScyCast) only use the network in the live
-  engine: in offline renders a sender passes its input through and a receiver adds nothing,
-  where REAPER streams during renders too. ScyStream plays a stream of another sample rate at
+- Network stock plugins (ScyStream, ScyNINJAM, ScyCast) in offline renders: Scythe renders
+  only at full speed (REAPER's "1x offline" and online render modes are not read), so a
+  ScyStream receiver adds only the little that arrives while it renders, which, as in REAPER,
+  varies from render to render. REAPER's sender sends a few blocks past the render's end
+  (345,600 frames for a 336,000-frame render); Scythe sends exactly the rendered blocks. A
+  render whose ScyCast server stops reading waits up to 5 s per write before it drops the
+  stream. Whether ReaNINJAM can connect in a render could not be observed (it connects only
+  from its window; a headless render made no connection), so ScyNINJAM never does and passes
+  its input through, as REAPER's unconnected one does. ScyStream plays a stream of another sample rate at
   the project's rate, and its receiver's buffering (a block plus 1024 frames, catching up past
   half a second) is its own. ScyNINJAM keeps only the last login outside the project,
   where ReaNINJAM also lists recent servers, and the remote channels' volumes, pans and mutes last

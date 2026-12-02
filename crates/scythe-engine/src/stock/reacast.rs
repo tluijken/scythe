@@ -12,7 +12,9 @@
 //! `GET /admin.cgi?pass=…&mode=updinfo&song=…`, when the stream starts and whenever it changes.
 //!
 //! The encoder is `lame` (as for MP3 renders), fed and read on threads of their own; the audio
-//! thread only hands samples over a lock-free ring. Only the live engine broadcasts.
+//! thread only hands samples over a lock-free ring. Offline renders broadcast too, as REAPER
+//! 7.73's do: the render connects, streams at render speed (waiting for the encoder rather
+//! than losing audio) and ends once the whole render has reached the server.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -156,6 +158,8 @@ pub enum Status {
 
 struct Shared {
     stop: AtomicBool,
+    /// The render ended: stream what is left in the ring, then close.
+    finish: AtomicBool,
     status: Mutex<Status>,
     sent: AtomicU64,
     title: Mutex<Option<Settings>>,
@@ -172,11 +176,26 @@ impl Shared {
 struct Link {
     ring: rtrb::Producer<f32>,
     shared: Arc<Shared>,
+    /// A render's stream thread, joined on drop so the render ends with the stream sent.
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Link {
+    /// Whether the stream thread still takes samples (it ends when the connection fails).
+    fn running(&self) -> bool {
+        Arc::strong_count(&self.shared) > 1
+    }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        match self.thread.take() {
+            Some(t) => {
+                self.shared.finish.store(true, Ordering::Release);
+                let _ = t.join();
+            }
+            None => self.shared.stop.store(true, Ordering::Relaxed),
+        }
     }
 }
 
@@ -219,7 +238,7 @@ fn send_title(settings: &Settings, base: SocketAddr) {
     });
 }
 
-fn stream(settings: Settings, engine_rate: u32, mut ring: rtrb::Consumer<f32>, shared: Arc<Shared>) {
+fn stream(settings: Settings, engine_rate: u32, mut ring: rtrb::Consumer<f32>, shared: Arc<Shared>, render: bool) {
     shared.set(Status::Connecting);
     let fail = |e: String| shared.set(Status::Error(e));
     let (base, source) = match settings.addresses() {
@@ -231,6 +250,9 @@ fn stream(settings: Settings, engine_rate: u32, mut ring: rtrb::Consumer<f32>, s
     };
     let _ = socket.set_nodelay(true);
     let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+    if render {
+        let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
+    }
     if socket.write_all(format!("{}\r\n", settings.password).as_bytes()).is_err() {
         return fail("Error connecting to server".into());
     }
@@ -286,6 +308,9 @@ fn stream(settings: Settings, engine_rate: u32, mut ring: rtrb::Consumer<f32>, s
         }
         let n = ring.slots() / 2;
         if n == 0 {
+            if shared.finish.load(Ordering::Acquire) && ring.is_empty() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(2));
             continue;
         }
@@ -313,10 +338,16 @@ fn stream(settings: Settings, engine_rate: u32, mut ring: rtrb::Consumer<f32>, s
         }
     }
     drop(pcm);
-    let _ = lame.kill();
-    let _ = lame.wait();
-    let _ = socket.shutdown(std::net::Shutdown::Both);
-    let _ = writer.join();
+    if shared.finish.load(Ordering::Acquire) && !shared.stop.load(Ordering::Relaxed) {
+        let _ = lame.wait();
+        let _ = writer.join();
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+    } else {
+        let _ = lame.kill();
+        let _ = lame.wait();
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+        let _ = writer.join();
+    }
     if matches!(*shared.status.lock().unwrap_or_else(|e| e.into_inner()), Status::Connected) {
         shared.set(Status::NotConnected);
     }
@@ -327,17 +358,30 @@ pub struct Cast {
     settings: Settings,
     sample_rate: u32,
     network: bool,
+    /// An offline render's: it waits for the encoder rather than dropping a block, and the
+    /// stream ends with the render.
+    render: bool,
     link: Option<Link>,
     dropped: u64,
 }
 
 impl Cast {
     pub fn new(chunk: &[u8], sample_rate: u32, network: bool) -> Option<Self> {
+        Self::build(chunk, sample_rate, network, false)
+    }
+
+    /// An offline render's ReaCast, which streams the render as it runs, as REAPER's does.
+    pub fn for_render(chunk: &[u8], sample_rate: u32) -> Option<Self> {
+        Self::build(chunk, sample_rate, true, true)
+    }
+
+    fn build(chunk: &[u8], sample_rate: u32, network: bool, render: bool) -> Option<Self> {
         let mut c = Self {
             settings: Settings::parse(chunk)?,
             chunk: chunk.to_vec(),
             sample_rate,
             network,
+            render,
             link: None,
             dropped: 0,
         };
@@ -393,13 +437,16 @@ impl Cast {
         let (ring, consumer) = rtrb::RingBuffer::new(self.sample_rate as usize * 2 * RING_SECONDS);
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            finish: AtomicBool::new(false),
             status: Mutex::new(Status::Connecting),
             sent: AtomicU64::new(0),
             title: Mutex::new(None),
         });
-        let (s, rate, sh) = (self.settings.clone(), self.sample_rate, shared.clone());
-        if std::thread::Builder::new().name("reacast".into()).spawn(move || stream(s, rate, consumer, sh)).is_ok() {
-            self.link = Some(Link { ring, shared });
+        let (s, rate, sh, render) = (self.settings.clone(), self.sample_rate, shared.clone(), self.render);
+        if let Ok(t) =
+            std::thread::Builder::new().name("reacast".into()).spawn(move || stream(s, rate, consumer, sh, render))
+        {
+            self.link = Some(Link { ring, shared, thread: render.then_some(t) });
         }
     }
 }
@@ -462,6 +509,9 @@ impl Effect for Cast {
     fn process(&mut self, left: &mut [f32], right: &mut [f32], _ctx: &ProcessContext) {
         let Some(link) = &mut self.link else { return };
         let gain = self.settings.gain as f32;
+        while self.render && link.ring.slots() < left.len() * 2 && link.running() {
+            std::thread::sleep(Duration::from_micros(200));
+        }
         match link.ring.write_chunk_uninit(left.len() * 2) {
             Ok(chunk) => {
                 chunk.fill_from_iter(left.iter().zip(right.iter()).flat_map(|(l, r)| [l * gain, r * gain]));

@@ -12,9 +12,10 @@
 //! block, u32 0, u32 0, u32 0, u8[4] message, u8[4] 0`).
 //!
 //! The sockets live on threads of their own: the audio thread hands blocks over through
-//! lock-free rings and never touches the network. Only the live engine streams (it is the
-//! one with an audio device): in offline renders a sender passes its input through and a
-//! receiver adds nothing, so rendering a project never sends anything.
+//! lock-free rings and never touches the network. Offline renders stream too, as REAPER
+//! 7.73's do at render speed: a sender there waits for room in its ring rather than losing a
+//! block and has sent every block when the render ends; a receiver adds what has arrived by
+//! then. Instances made only to read or show a state stay off the network.
 
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -204,22 +205,32 @@ fn unpack(w: u32) -> [u8; 3] {
 struct Outbox {
     ring: rtrb::Producer<u32>,
     stop: Arc<AtomicBool>,
+    /// A render's sender thread, joined on drop so the blocks still in the ring leave first.
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Outbox {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
 impl Outbox {
-    fn start(settings: &Settings, sample_rate: u32, port: u16) -> Self {
+    /// Whether the sender thread still takes blocks (it ends early when it cannot bind).
+    fn running(&self) -> bool {
+        Arc::strong_count(&self.stop) > 1
+    }
+
+    fn start(settings: &Settings, sample_rate: u32, port: u16, render: bool) -> Self {
         let (ring, consumer) = rtrb::RingBuffer::new(sample_rate as usize * RING_SECONDS * (MAX_CHANNELS + 1) + 4096);
         let stop = Arc::new(AtomicBool::new(false));
         let (s, flag) = (settings.clone(), stop.clone());
-        let _ =
+        let thread =
             std::thread::Builder::new().name("reastream send".into()).spawn(move || send_loop(s, port, consumer, flag));
-        Self { ring, stop }
+        Self { ring, stop, thread: thread.ok().filter(|_| render) }
     }
 }
 
@@ -237,8 +248,11 @@ fn send_loop(settings: Settings, port: u16, mut ring: rtrb::Consumer<u32>, stop:
             let _ = socket.send_to(d, t);
         }
     };
-    while !stop.load(Ordering::Relaxed) {
+    loop {
         let Ok(tag) = ring.pop() else {
+            if stop.load(Ordering::Acquire) && ring.is_empty() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(1));
             continue;
         };
@@ -452,8 +466,10 @@ pub struct Stream {
     settings: Settings,
     resv: f64,
     sample_rate: u32,
-    /// Whether this instance talks to the network (the live engine's).
+    /// Whether this instance talks to the network (the live engine's or a render's).
     network: bool,
+    /// An offline render's: a sender waits for room in its ring rather than dropping a block.
+    render: bool,
     port: u16,
     link: Link,
     events: Vec<(usize, [u8; 3])>,
@@ -469,12 +485,26 @@ impl Stream {
 
     /// A ReaStream listening on and sending to `port` (tests use others than REAPER's).
     pub fn on_port(chunk: &[u8], sample_rate: u32, network: bool, port: u16) -> Option<Self> {
+        Self::build(chunk, sample_rate, network, false, port)
+    }
+
+    /// An offline render's ReaStream, which streams as REAPER's does while it renders.
+    pub fn for_render(chunk: &[u8], sample_rate: u32) -> Option<Self> {
+        Self::render_on_port(chunk, sample_rate, PORT)
+    }
+
+    pub fn render_on_port(chunk: &[u8], sample_rate: u32, port: u16) -> Option<Self> {
+        Self::build(chunk, sample_rate, true, true, port)
+    }
+
+    fn build(chunk: &[u8], sample_rate: u32, network: bool, render: bool, port: u16) -> Option<Self> {
         let mut s = Self {
             settings: Settings::parse(chunk)?,
             chunk: chunk.to_vec(),
             resv: 0.0,
             sample_rate,
             network,
+            render,
             port,
             link: Link::Off,
             events: Vec::with_capacity(1024),
@@ -512,7 +542,7 @@ impl Stream {
         }
     }
 
-    /// Whether the network side runs: enabled, and in the live engine.
+    /// Whether the network side runs: enabled, in the live engine or a render.
     pub fn linked(&self) -> bool {
         !matches!(self.link, Link::Off)
     }
@@ -524,7 +554,7 @@ impl Stream {
             return;
         }
         self.link = if s.send {
-            Link::Send(Outbox::start(s, self.sample_rate, self.port))
+            Link::Send(Outbox::start(s, self.sample_rate, self.port, self.render))
         } else {
             Link::Receive(Receiver::start(&s.identifier, self.sample_rate, self.port))
         };
@@ -538,7 +568,13 @@ impl Stream {
             Link::Send(out) => {
                 let channels = self.settings.channels.min(chans.len());
                 let need = 4 + channels * n;
+                let room = |out: &Outbox, words: usize| {
+                    while self.render && out.ring.slots() < words && out.running() {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                };
                 if channels > 0 {
+                    room(out, need);
                     match out.ring.write_chunk_uninit(need) {
                         Ok(chunk) => {
                             let head = [AUDIO, channels as u32, n as u32, ctx.sample_rate];
@@ -549,6 +585,7 @@ impl Stream {
                     }
                 }
                 if !self.events.is_empty() {
+                    room(out, 2 + 2 * self.events.len());
                     match out.ring.write_chunk_uninit(2 + 2 * self.events.len()) {
                         Ok(chunk) => {
                             let body = self.events.iter().flat_map(|&(at, m)| [at as u32, pack(m)]);

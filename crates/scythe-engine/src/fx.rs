@@ -874,6 +874,8 @@ pub struct FxRegistry {
     pub monitor_fx: Vec<FxSlot>,
     /// The live engine's audio device, for hardware inserts.
     pub hardware: Option<Arc<crate::hardware_io::HardwareIo>>,
+    /// Builds an offline render's effects: network effects stream while it renders.
+    pub render: bool,
     /// Runs ScyEQ-Pro slots through the installed ScyEQ-Pro plugin rather than the built-in EQ,
     /// to compare the two.
     pub host_scyeq_plugin: bool,
@@ -893,6 +895,7 @@ impl FxRegistry {
             nam_preloaded: Default::default(),
             monitor_fx: Vec::new(),
             hardware: None,
+            render: false,
             host_scyeq_plugin: false,
         }
     }
@@ -1540,6 +1543,7 @@ impl FxRegistry {
                         sample_rate: self.sample_rate,
                         project_dir: self.project_dir.as_deref(),
                         hardware: self.hardware.as_ref(),
+                        render: self.render,
                     };
                     // Settings an emulation does not cover run in REAPER's own binary when it
                     // is installed.
