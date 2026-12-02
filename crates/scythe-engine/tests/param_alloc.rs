@@ -95,7 +95,7 @@ fn reafir_gain_changes_neither_allocate_nor_free() {
 /// ReaVocode lays its bands out again when the band count changes, on the audio thread.
 #[test]
 fn reavocode_band_count_changes_neither_allocate_nor_free() {
-    let cx = StockContext { sample_rate: 48000, project_dir: None, hardware: None };
+    let cx = StockContext { sample_rate: 48000, project_dir: None, hardware: None, render: false };
     let carrier: Vec<f32> = (0..512).map(|i| 0.3 * ((i % 100) as f32 / 50.0 - 1.0)).collect();
     let ctx = ProcessContext {
         midi: None,
