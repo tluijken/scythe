@@ -14,6 +14,7 @@ mod live;
 #[cfg(any(windows, test))]
 mod main_window;
 mod nam;
+mod ninjam_login;
 mod palette;
 mod plugin_window;
 mod pump;

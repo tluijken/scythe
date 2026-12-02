@@ -13,6 +13,7 @@ use scythe_engine::stock::reastream::{self, Stream};
 
 use super::model::amp_db;
 use super::{Ctx, Field, card, field_box, knob_row, section_title, split_left, split_top, switch_param, value_box};
+use crate::ninjam_login::Saved;
 use crate::theme::{self, ACCENT, BG, TEXT, TEXT_DIM, TEXT_MID};
 use crate::ui::widgets;
 
@@ -268,9 +269,23 @@ pub(super) fn stream_status(
     }
 }
 
-/// The login a ScyNINJAM window starts from: the instance's last, or an anonymous one.
-fn fresh_login(last: Option<Login>) -> Login {
-    last.unwrap_or(Login { anonymous: true, ..Default::default() })
+/// The login a ScyNINJAM window starts from and whether it remembers the password: the
+/// instance's last, else the last one kept in Scythe's settings, else an anonymous one.
+fn fresh_login(last: Option<Login>, saved: Option<Saved>) -> (Login, bool) {
+    let remember = saved.as_ref().is_some_and(|s| s.remember_password);
+    match (last, saved) {
+        (Some(last), _) => (last, remember),
+        (None, Some(saved)) => (saved.login(), remember),
+        (None, None) => (Login { anonymous: true, ..Default::default() }, false),
+    }
+}
+
+/// Keeps the login just used as the last one, the password only when it is to be remembered.
+fn remember_login(cx: &mut Ctx, login: &Login) {
+    let saved = Saved::new(login, cx.ed.remember_password);
+    if let Err(e) = cx.app.ninjam_login.save(&saved) {
+        eprintln!("Cannot write {}: {e}", cx.app.ninjam_login.path().display());
+    }
 }
 
 pub fn ninjam(cx: &mut Ctx, ui: &mut Ui, rect: Rect) {
@@ -279,7 +294,12 @@ pub fn ninjam(cx: &mut Ctx, ui: &mut Ui, rect: Rect) {
     else {
         return;
     };
-    let login = (**cx.ed.login.get_or_insert_with(|| Box::new(fresh_login(last)))).clone();
+    if cx.ed.login.is_none() {
+        let (login, remember) = fresh_login(last, cx.app.ninjam_login.load());
+        cx.ed.login = Some(Box::new(login));
+        cx.ed.remember_password = remember;
+    }
+    let login = cx.ed.login.as_deref().cloned().unwrap_or_default();
     let (top, channels_rect) = split_top(rect, 6.0 * STEP + 40.0, 8.0);
     let (server, side) = split_left(top, (top.width() * 0.58).max(300.0), 8.0);
     card(ui, server);
@@ -295,8 +315,12 @@ pub fn ninjam(cx: &mut Ctx, ui: &mut Ui, rect: Rect) {
     if let Some(v) = text_row(cx, ui, row(2), NINJAM_PASSWORD, "Password", &login.password, true, 255) {
         next.password = v;
     }
-    if toggle(ui, row(3), login.anonymous, "Anonymous login") {
+    let (anonymous, remember) = split_left(row(3), row(3).width() * 0.5, 8.0);
+    if toggle(ui, anonymous, login.anonymous, "Anonymous login") {
         next.anonymous = !login.anonymous;
+    }
+    if toggle(ui, remember, cx.ed.remember_password, "Remember password") {
+        cx.ed.remember_password = !cx.ed.remember_password;
     }
     let busy = matches!(status, NinjamStatus::Connecting | NinjamStatus::Connected(_));
     let r = row(4);
@@ -328,6 +352,7 @@ pub fn ninjam(cx: &mut Ctx, ui: &mut Ui, rect: Rect) {
         connect = false;
     }
     if connect {
+        remember_login(cx, &next);
         let result = cx.act(|n: &mut Ninjam| n.connect(next.clone()));
         cx.ed.notice = result.and_then(Result::err);
     }
@@ -739,7 +764,30 @@ pub(super) mod tests {
         assert_eq!(gain_db(reaninjam::NEW_CHANNEL_GAIN).round(), -12.0);
         assert_eq!(db_gain(-60.0), 0.0);
         assert_eq!(ninjam_status(&NinjamStatus::Connected("me@x".into()), "h").1, "Connected as me@x");
-        assert!(fresh_login(None).anonymous);
+        assert_eq!(fresh_login(None, None), (Login { anonymous: true, ..Default::default() }, false));
+    }
+
+    #[test]
+    fn ninjam_starts_from_the_last_login_kept_outside_the_project() {
+        let kept =
+            Login { host: "jam.example:2050".into(), user: "me".into(), password: "pw".into(), ..Default::default() };
+        let stored = Saved::new(&kept, true);
+        assert_eq!(fresh_login(None, Some(stored.clone())), (kept.clone(), true));
+        let typed = Login { host: "other.example".into(), ..Default::default() };
+        assert_eq!(fresh_login(Some(typed.clone()), Some(stored)), (typed, true), "the instance's own login first");
+
+        let markers = [0xef, 0xbe, 0xad, 0xde, 0x0d, 0xf0, 0xad, 0xde];
+        let (mut app, mut ed) = app_with(stock_slot(stock("ReaNINJAM"), &markers), Kind::Ninjam);
+        let dir = std::env::temp_dir().join(format!("scythe-ninjam-editor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        app.ninjam_login = crate::ninjam_login::LoginStore::new(dir.join("ninjam.json"));
+        with_cx(&mut app, &mut ed, |cx| remember_login(cx, &kept));
+        assert_eq!(app.ninjam_login.load().map(|s| s.login()), Some(Login { password: String::new(), ..kept.clone() }));
+        ed.remember_password = true;
+        with_cx(&mut app, &mut ed, |cx| remember_login(cx, &kept));
+        assert_eq!(app.ninjam_login.load().map(|s| s.login()), Some(kept));
+        assert_eq!(saved(&app), markers, "the project keeps none of it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

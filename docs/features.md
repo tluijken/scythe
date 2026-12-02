@@ -284,8 +284,8 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   only hands samples over lock-free rings), and touch the network only in the live engine and
   only when the project's settings (enabled, broadcast) or a connect say so.
   Each has an editor window (Edit on the FX slot): ScyStream's mode, identifier, destination
-  and channels, with whether a stream arrives; ScyNINJAM's server, user name, password and
-  anonymous login, connect and disconnect with the server's answer, the tempo, interval and
+  and channels, with whether a stream arrives; ScyNINJAM's server, user name, password,
+  anonymous login and Remember password switches, connect and disconnect with the server's answer, the tempo, interval and
   beat with the metronome, and the other players' channels with a volume (-12 dB for a new
   one, as REAPER), a pan and a mute each, applied on the audio thread from gains worked out
   when set (the pan is a balance, as measured from ReaNINJAM: the far side falls linearly, the near side
@@ -293,7 +293,11 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   stream name, genre, URL, title, bitrate, sample rate and channels with the broadcast switch,
   its connection and the bytes sent. Passwords stay hidden until shown. What the editors change is saved in REAPER's state
   (REAPER keeps no NINJAM login) and undoes like any FX edit; the network threads take the
-  change, never the audio thread.
+  change, never the audio thread. As ReaNINJAM keeps its last login in `reaninjam.ini` beside
+  REAPER's settings, ScyNINJAM keeps its in `ninjam.json` in Scythe's config folder
+  (`$XDG_CONFIG_HOME/scythe`, readable by the user only) when it connects: server, user name
+  and anonymous switch, and the password only with Remember password on (ReaNINJAM writes an
+  empty password otherwise); a ScyNINJAM window that has not connected yet starts from it.
 - **Pitch stock effects**: ScyTune detects the pitch of its input (note, cents and frequency for a tuner, read
   from the effect) and, with ReaTune's automatic correction on, pulls it to the nearest note of
   its scale over its window grid and attack as REAPER does; REAPER's simple windowed shifter is

@@ -227,6 +227,8 @@ pub struct ScytheApp {
     seen_loads: u64,
     /// The NAM model library, TONE3000 and the NAM panel.
     pub nam: crate::nam::NamHub,
+    /// Where the last NINJAM login is kept.
+    pub ninjam_login: crate::ninjam_login::LoginStore,
     /// Toolbar icons loaded from REAPER's `Data/toolbar_icons`, by file name.
     pub(crate) toolbar_icons: HashMap<String, Option<egui::TextureHandle>>,
     /// Every ScyEQ-Pro in the project, with the session revision and load it was listed at.
@@ -366,6 +368,7 @@ impl ScytheApp {
             gfx_views: Vec::new(),
             seen_loads: 0,
             nam: crate::nam::NamHub::new(),
+            ninjam_login: crate::ninjam_login::LoginStore::default_location(),
             toolbar_icons: HashMap::new(),
             eq_instance_list: Default::default(),
         };

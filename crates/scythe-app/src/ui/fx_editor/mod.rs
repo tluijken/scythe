@@ -295,6 +295,8 @@ pub struct FxEditor {
     reveal: bool,
     /// ScyNINJAM's login as typed, and what its last connect said.
     login: Option<Box<scythe_engine::stock::ninjam::Login>>,
+    /// Whether ScyNINJAM keeps the password with the last login.
+    remember_password: bool,
     notice: Option<String>,
     /// ScyStream's count of received frames and when it last grew.
     heard: (u64, Option<Instant>),
@@ -348,6 +350,7 @@ impl FxEditor {
             drafts: HashMap::new(),
             reveal: false,
             login: None,
+            remember_password: false,
             notice: None,
             heard: (0, None),
             tuner: None,

@@ -1,9 +1,9 @@
 //! The editors of ScyStream, ScyCast, ScyNINJAM and ScyTune: typed settings and switches land
-//! in REAPER's state and undo, a NINJAM login reaches the effect, and the remote channels of a
-//! session on a local test server are muted and panned. The plugin browser adds every stock
-//! emulation.
+//! in REAPER's state and undo, a NINJAM login reaches the effect and is kept outside the
+//! project for the next window, and the remote channels of a session on a local test server
+//! are muted and panned. The plugin browser adds every stock emulation.
 
-use egui::accesskit::Role;
+use egui::accesskit::{Role, Toggled};
 use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use scythe_engine::builtin::{stock_slot, stock_state};
@@ -121,10 +121,21 @@ fn network_and_tuner_editors_change_their_effects() {
     close(&mut t, cast);
 
     let markers = [0xef, 0xbe, 0xad, 0xde, 0x0d, 0xf0, 0xad, 0xde];
+    let kept = t.app().ninjam_login.clone();
+    let _ = std::fs::remove_file(kept.path());
     let ninjam = open(&mut t, "ReaNINJAM", &markers);
     type_into(&mut t, "Server", "127.0.0.1:1");
     type_into(&mut t, "User name", "drums");
+    type_into(&mut t, "Password", "pw");
     t.click("Connect");
+    let last = kept.load().expect("the login is kept in Scythe's settings");
+    assert_eq!((last.host.as_str(), last.user.as_str(), last.password), ("127.0.0.1:1", "drums", None));
+    assert!(!std::fs::read_to_string(kept.path()).unwrap().contains("pw"), "no password unless remembered");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(kept.path()).unwrap().permissions().mode() & 0o777, 0o600);
+    }
     let drums = t.track("Drums").id;
     let owner = FxOwner::Track(drums);
     let slots = crate::ui::fx_editor::chain_slots(t.app(), &owner);
@@ -134,7 +145,13 @@ fn network_and_tuner_editors_change_their_effects() {
     let Some(Status::Failed(why)) = status() else { unreachable!() };
     t.wait_has(&why);
     let login = inst.with(|e| e.as_any_mut()?.downcast_mut::<Ninjam>()?.login().cloned()).flatten();
-    let want = Login { host: "127.0.0.1:1".into(), user: "drums".into(), anonymous: true, ..Default::default() };
+    let want = Login {
+        host: "127.0.0.1:1".into(),
+        user: "drums".into(),
+        password: "pw".into(),
+        anonymous: true,
+        ..Default::default()
+    };
     assert_eq!(login, Some(want), "the typed login reached the effect");
     assert_eq!(state(&t, ninjam), markers, "REAPER keeps no login in the project");
 
@@ -146,7 +163,10 @@ fn network_and_tuner_editors_change_their_effects() {
     let login = Login { host: server.addr.to_string(), user: "keys".into(), anonymous: true, ..Default::default() };
     keys.connect(login).unwrap();
     type_into(&mut t, "Server", &server.addr.to_string());
+    t.click_role(Role::CheckBox, "Remember password");
     t.click("Connect");
+    let last = kept.load().unwrap();
+    assert_eq!((last.host, last.password.as_deref()), (server.addr.to_string(), Some("pw")), "remembered on request");
     t.until("two remote channels", 20.0, |t| t.h.query_all_by_role(Role::CheckBox).filter(is_mute).count() == 2);
     t.click_role(Role::CheckBox, "Mute bot \u{b7} bot");
     let pan = pan_field(&t, "Mute keys \u{b7} piano");
@@ -173,6 +193,13 @@ fn network_and_tuner_editors_change_their_effects() {
     assert_eq!(mix(BOT), Some(ChannelMix { gain: NEW_CHANNEL_GAIN, pan: 0.0, mute: true }), "only that row");
     assert_eq!(state(&t, ninjam), markers, "REAPER keeps no channel mix in the project");
     close(&mut t, ninjam);
+    let other = open(&mut t, "ReaNINJAM", &markers);
+    let field = |t: &TestApp, placeholder: &str| t.h.get_by(|n| n.data().placeholder() == Some(placeholder)).value();
+    assert_eq!(field(&t, "Server"), Some(server.addr.to_string()), "a new window starts from the last login");
+    assert_eq!(field(&t, "User name").as_deref(), Some("drums"));
+    let remember = t.h.get_by_role_and_label(Role::CheckBox, "Remember password");
+    assert_eq!(remember.accesskit_node().toggled(), Some(Toggled::True));
+    close(&mut t, other);
 
     let fresh: Vec<u8> = reatune::DEFAULTS.iter().flat_map(|w| w.to_le_bytes()).collect();
     let tune = open(&mut t, "ReaTune", &fresh);
