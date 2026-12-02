@@ -297,7 +297,8 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   beat with the metronome, and the other players' channels with a volume (-12 dB for a new
   one, as REAPER), a pan and a mute each, applied on the audio thread from gains worked out
   when set (the pan is a balance, as measured from ReaNINJAM: the far side falls linearly, the near side
-  stays at unity; none of it is saved, as in REAPER); ScyCast's server, port, password,
+  stays at unity, and a mono channel plays on both sides at its volume; none of it is saved, as
+  in REAPER); ScyCast's server, port, password,
   stream name, genre, URL, title, bitrate, sample rate and channels with the broadcast switch,
   its connection and the bytes sent. Passwords stay hidden until shown. What the editors change is saved in REAPER's state
   (REAPER keeps no NINJAM login) and undoes like any FX edit; the network threads take the

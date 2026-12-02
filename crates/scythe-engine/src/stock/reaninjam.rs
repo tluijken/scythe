@@ -13,7 +13,8 @@
 //! stores none of them). The pan is a balance, as measured from REAPER 7.73's ReaNINJAM
 //! (`ninjam_pan_ref`): the far side falls linearly to silence and the near side stays at unity,
 //! which is `PanLaw` at 0 dB with the linear taper rather than the hybrid one tracks default to.
-//! A stereo channel keeps its sides apart: left plays only on the left, right on the right.
+//! A stereo channel keeps its sides apart: left plays only on the left, right on the right; a
+//! mono channel plays on both sides at the volume (0 dB per side) when centred.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -554,5 +555,51 @@ mod tests {
         fx.set_channel_mute(BOT, 0, true);
         let muted = run(&mut fx, rate as usize);
         assert!(muted.iter().all(|&(l, r)| l == 0.0 && r == 0.0), "a muted channel is silent");
+    }
+
+    /// A mono channel (a one-channel Vorbis interval) plays at its volume on both sides when
+    /// centred, 0 dB per side, and pans with the same balance; the far side relative to centre
+    /// as REAPER's ReaNINJAM played it at the pans its window showed (`ninjam_pan_ref mono`).
+    #[test]
+    fn a_mono_remote_channel_plays_on_both_sides() {
+        let rate = 48000;
+        let server = Server::start(Config { bpm: 240, bpi: 4, ..Default::default() }, 0).unwrap();
+        let mut fx = Ninjam::new(&MARKERS, rate, true);
+        fx.metronome = 0.0;
+        fx.set_channel_gain(BOT, 0, 1.0);
+        let login = Login { host: server.addr.to_string(), user: "me".into(), anonymous: true, ..Default::default() };
+        fx.connect(login).unwrap();
+        wait("the login", || matches!(fx.status(), Status::Connected(_)) && fx.tempo() == (240, 4));
+        let tone: Vec<f32> = (0..rate as usize).map(|i| 0.4 * (i as f32 * 0.03).sin()).collect();
+        let data = ninjam::encode(&tone, 1, rate, 8.0).unwrap();
+        server.inject(0, data.clone());
+        wait("the subscription", || server.log.lock().unwrap().masks.iter().any(|m| m.1 == BOT));
+        for _ in 0..4 {
+            server.inject(0, data.clone());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        for (pan, far) in [(0.0, 1.0), (0.60, 0.400), (-0.48, 0.520), (-0.92, 0.0798)] {
+            fx.set_channel_pan(BOT, 0, pan);
+            let mut out = Vec::new();
+            for _ in 0..rate as usize / 480 {
+                let (mut l, mut r) = (vec![0.0f32; 480], vec![0.0f32; 480]);
+                fx.process(&mut l, &mut r, &context());
+                out.extend(l.into_iter().zip(r));
+            }
+            let (wl, wr) = if pan > 0.0 {
+                (far, 1.0)
+            } else if pan < 0.0 {
+                (1.0, far)
+            } else {
+                (1.0, 1.0)
+            };
+            for (k, &(l, r)) in out.iter().enumerate().skip(2000).step_by(97) {
+                let want = 0.4 * (k as f32 * 0.03).sin();
+                assert!(
+                    (l - wl * want).abs() < 0.03 && (r - wr * want).abs() < 0.03,
+                    "pan {pan}, frame {k}: {l} {r} vs {want}"
+                );
+            }
+        }
     }
 }
