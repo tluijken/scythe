@@ -79,6 +79,8 @@ const SURROUND_FRESH: Fresh = Fresh {
         "AAAAAAAAAAAAAAAAAADwPwAAAAAEAAAAbGVmdAAAAAAAAPA/AAAAAAAA8D8AAAAAAAAAAAAAAAAAAAAAAAAAAAAA8D8AAAAABQAAAHJpZ2h0",
     ),
 };
+/// REAPER's fresh ReaStream with its enabled switch off, so a new one opens no UDP listener on a
+/// live rig until it is switched on.
 const STREAM_FRESH: Fresh = Fresh {
     display: "VST: ReaStream (Cockos) (8ch)",
     header: concat!(
@@ -86,7 +88,7 @@ const STREAM_FRESH: Fresh = Fresh {
         "AAAAAAAABAAAAAAAAAAIAAAAAAAAABAAAAAAAAAAIAAAAAAAAABAAAAAAAAAAIAAAAAAAAAArAAAAAEAAAAAABAA",
     ),
     chunk: concat!(
-        "AAAAAAIAAAABAAAAZGVmYXVsdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAAAAIAAAAAAAAAZGVmYXVsdAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
     ),
 };
@@ -535,14 +537,17 @@ mod tests {
         assert_eq!(&state[1544..], &tail);
     }
 
-    /// The network plugins come in neither sending nor connecting: ScyStream receives (as
-    /// REAPER's fresh ReaStream does), ScyNINJAM waits for a login, ScyCast does not broadcast.
+    /// The network plugins come in neither sending, listening nor connecting: ScyStream is
+    /// switched off (REAPER's fresh ReaStream receives and is on), ScyNINJAM waits for a login,
+    /// ScyCast does not broadcast.
     #[test]
     fn fresh_network_plugins_stay_quiet() {
         use crate::stock::{reacast, reaninjam, reastream};
         let stream = reastream::Settings::parse(&Builtin::NetworkStream.default_state()).unwrap();
-        assert!(!stream.send);
+        assert!(!stream.send && !stream.enabled);
         assert_eq!((stream.channels, stream.identifier.as_str()), (2, "default"));
+        let live = reastream::Stream::on_port(&Builtin::NetworkStream.default_state(), 48000, true, 58_792).unwrap();
+        assert!(!live.linked());
         assert!(!reacast::Settings::parse(&Builtin::Shoutcast.default_state()).unwrap().broadcast);
         let ninjam = reaninjam::Ninjam::new(&Builtin::Ninjam.default_state(), 48000, true);
         assert_eq!(ninjam.status(), crate::stock::ninjam::Status::Closed);

@@ -315,8 +315,11 @@ compared with REAPER 7.73 is in [verification.md](verification.md).
   pitch shifter, tuner, drum synth, voice multiplier, surround panner or network effect holds
   what REAPER 7.73 writes for a freshly added instance on a stereo track (slot title, pin
   maps and state, read from headless REAPER after `TrackFX_AddByName`), except the string bytes ReaCast leaves uninitialised, which are zero.
-  The network ones start quiet: ScyStream receives (REAPER's default), ScyNINJAM waits for a
-  login and ScyCast does not broadcast. ScySampler is not offered: it needs a sample, and no
+  The network ones start quiet: ScyStream holds REAPER's fresh state switched off (receiving,
+  two channels, identifier `default`), so it opens no UDP listener until it is switched on
+  (REAPER's own fresh ReaStream is on, and its ReaStream binds port 58710 even when off);
+  ScyNINJAM waits for a login and ScyCast does not broadcast. Projects keep the switch they
+  were saved with. ScySampler is not offered: it needs a sample, and no
   editor loads one yet.
 - **Stock effect editors**: The stock effects (ScyEQ, ScyComp, ScyXcomp, ScyGate, ScyLimit,
   ScyDelay, ScyFir, ScyVerbate, ScyVerb, ScySynth, ScyInsert, ScyControlMIDI) get **Edit** too,

@@ -768,6 +768,25 @@ mod tests {
         assert!(matches!(tx.link, Link::Off));
     }
 
+    /// A switched-off receiver in the live engine leaves its port free; switching it on binds it.
+    #[test]
+    fn a_disabled_receiver_binds_no_socket() {
+        let port = 58_791;
+        let mut chunk = state(false, 2, "quiet", "");
+        chunk[8..12].copy_from_slice(&0u32.to_le_bytes());
+        let mut rx = Stream::on_port(&chunk, 48000, true, port).unwrap();
+        assert!(!rx.linked() && rx.received().is_none());
+        std::thread::sleep(Duration::from_millis(300));
+        drop(UdpSocket::bind(("0.0.0.0", port)).expect("the port is free"));
+        rx.set_param(ENABLED, 1.0);
+        assert!(rx.linked());
+        let bound = (0..40).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            UdpSocket::bind(("0.0.0.0", port)).is_err()
+        });
+        assert!(bound, "switched on, the receiver listens");
+    }
+
     /// A sender and a receiver on a private port: the receiver adds what was sent, MIDI
     /// included, to its own input.
     #[test]
