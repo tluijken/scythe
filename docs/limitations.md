@@ -326,9 +326,8 @@ measured.
   the project's rate, and its receiver's buffering (a block plus 1024 frames, catching up past
   half a second) is its own. ScyNINJAM's window remembers the login only while the effect runs (REAPER's
   ReaNINJAM keeps its servers in its own settings, not in the project; Scythe keeps none), and
-  the remote channels' volumes last as long; it uploads each interval once it ends rather than
-  while it records, has one stereo local channel, plays remote channels in the centre with no
-  pan or mute of their own, and its metronome click is its own sound; there is no chat, session
+  the remote channels' volumes, pans and mutes last as long; it uploads each interval once it ends rather than
+  while it records, has one stereo local channel, and its metronome click is its own sound; there is no chat, session
   archive or server list. ScyCast and ScyNINJAM encode with `lame` and `oggenc` (as renders
   do), so their streams are not REAPER's bytes; ScyCast speaks SHOUTcast 1 only, as ReaCast
   does. The editors of these effects and of ScyTune are the desktop app's; the web UI shows

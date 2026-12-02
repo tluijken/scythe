@@ -40,6 +40,23 @@ fn pan_field(t: &TestApp, mute: &str) -> egui::Rect {
     egui::Rect::from_min_size(egui::pos2(m.right() + 8.0, m.top()), egui::vec2(92.0, m.height()))
 }
 
+/// The volume field right of that pan field, to the row's end.
+fn volume_field(t: &TestApp, mute: &str) -> egui::Rect {
+    let pan = pan_field(t, mute);
+    egui::Rect::from_min_size(egui::pos2(pan.right() + 8.0, pan.top()), egui::vec2(168.0, pan.height()))
+}
+
+/// Double-clicks a value field, types `text` over its number and presses Enter.
+fn type_over(t: &mut TestApp, field: egui::Rect, text: &str) {
+    t.double_click_at(field.center());
+    t.type_text(text);
+    t.key(Key::Enter);
+}
+
+fn amp_db(gain: f32) -> f32 {
+    20.0 * gain.log10()
+}
+
 fn close(t: &mut TestApp, index: usize) {
     let drums = t.track("Drums").id;
     crate::ui::fx_editor::toggle(t.app(), Some(drums), index);
@@ -144,6 +161,13 @@ fn network_and_tuner_editors_change_their_effects() {
     let keys_mix = mix("keys@").unwrap();
     assert_eq!((keys_mix.gain, keys_mix.mute), (NEW_CHANNEL_GAIN, false));
     assert!((-0.6..=-0.3).contains(&keys_mix.pan), "dragging left pans left: {}", keys_mix.pan);
+    type_over(&mut t, pan, "R25");
+    let volume = volume_field(&t, "Mute keys \u{b7} piano");
+    type_over(&mut t, volume, "-3");
+    let keys_mix = mix("keys@").unwrap();
+    assert_eq!(keys_mix.pan, 0.25, "a typed pan");
+    assert!((amp_db(keys_mix.gain) + 3.0).abs() < 1e-3, "a typed volume: {}", keys_mix.gain);
+    assert_eq!(mix(BOT), Some(ChannelMix { gain: NEW_CHANNEL_GAIN, pan: 0.0, mute: true }), "only that row");
     assert_eq!(state(&t, ninjam), markers, "REAPER keeps no channel mix in the project");
     close(&mut t, ninjam);
 
